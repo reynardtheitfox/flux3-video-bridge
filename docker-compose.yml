@@ -1,6 +1,6 @@
 services:
   flux3-video-bridge:
-    image: ghcr.io/reynardtheitfox/flux3-video-bridge:0.2.2
+    image: ghcr.io/reynardtheitfox/flux3-video-bridge:0.2.3
     container_name: flux3-video-bridge
     restart: unless-stopped
     environment:

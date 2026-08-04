@@ -231,7 +231,7 @@ async def test_uses_hermes_managed_fal_text_to_video_contract(monkeypatch, tmp_p
             "aspect_ratio": "16:9",
             "resolution": "720p",
             "duration": "5",
-            "generate_audio_switch": True,
+            "generate_audio": True,
         },
         "idempotency_key": "bridge-job-123",
     }
@@ -274,7 +274,7 @@ async def test_image_to_video_uses_in_memory_data_uri(monkeypatch, tmp_path) -> 
         "image_url": "data:image/png;base64,ZnJhbWU=",
         "resolution": "720p",
         "duration": "5",
-        "generate_audio_switch": False,
+        "generate_audio": False,
     }
     assert captured["idempotency_key"] == "bridge-job-image"
 

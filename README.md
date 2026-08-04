@@ -2,7 +2,7 @@
 
 A narrow LAN sidecar that translates Marinara Engine's local ComfyUI video protocol (plus a deliberately small OpenRouter-like `/v1/videos` API) into Hermes Agent's Nous-managed FAL video queue.
 
-Release `0.2.2` is pinned to **PixVerse v6**. It does not use the retired FLUX 3 promotional gateway and cannot select premium FAL video families.
+Release `0.2.3` is pinned to **PixVerse v6**. It does not use the retired FLUX 3 promotional gateway and cannot select premium FAL video families.
 
 ## Why PixVerse v6
 
@@ -112,7 +112,7 @@ Tests use fake managed queue handles and synthetic MP4 payloads. They do not sub
 The image is published as:
 
 ```text
-ghcr.io/reynardtheitfox/flux3-video-bridge:0.2.2
+ghcr.io/reynardtheitfox/flux3-video-bridge:0.2.3
 ```
 
 Production is controlled by Mini. Do not give the static-build host production write credentials. Verify the immutable image digest and GitHub release workflow before changing the running Compose image.
