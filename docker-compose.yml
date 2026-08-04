@@ -1,6 +1,6 @@
 services:
   flux3-video-bridge:
-    image: ghcr.io/reynardtheitfox/flux3-video-bridge:0.2.0
+    image: ghcr.io/reynardtheitfox/flux3-video-bridge:0.2.1
     container_name: flux3-video-bridge
     restart: unless-stopped
     environment:
@@ -14,7 +14,7 @@ services:
       HERMES_SHARED_AUTH_DIR: /nous-shared
     volumes:
       - /mnt/cache/appdata/nous-bridge/config:/config
-      - /mnt/cache/appdata/hermes-agent/shared/nous-oauth:/nous-shared:ro
+      - /mnt/cache/appdata/hermes-agent/shared:/nous-shared:ro
     read_only: true
     tmpfs:
       - /tmp:size=64m,mode=1777
