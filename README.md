@@ -2,11 +2,11 @@
 
 A narrow LAN sidecar that translates Marinara Engine's local ComfyUI video protocol (plus a deliberately small OpenRouter-like `/v1/videos` API) into Hermes Agent's Nous-managed FAL video queue.
 
-Release `0.2.0` is pinned to **PixVerse v6**. It does not use the retired FLUX 3 promotional gateway and cannot select premium FAL video families.
+Release `0.2.1` is pinned to **PixVerse v6**. It does not use the retired FLUX 3 promotional gateway and cannot select premium FAL video families.
 
 ## Why PixVerse v6
 
-PixVerse v6 is Hermes' default cheap-tier FAL family and supports both text-to-video and image-to-video, 1–15 second clips, 360p–1080p output, negative prompts at the provider level, and generated audio. The bridge deliberately narrows that surface to 5–15 seconds, 720p/1080p, and Marinara's 16:9/9:16 workflow contract.
+PixVerse v6 is Hermes' default cheap-tier FAL family and supports both text-to-video and image-to-video, 1–15 second clips, 360p–1080p output, negative prompts at the provider level, and generated audio. The bridge deliberately narrows that surface to 5–15 seconds, 720p, and Marinara's 16:9/9:16 workflow contract.
 
 For recurring furry or other stylized characters, use **image-to-video** with a clean canonical character image. Text-to-video is useful for one-offs and connection testing but is not an identity system.
 
@@ -33,7 +33,7 @@ The bridge calls the deterministic video provider directly. It does not invoke a
 - Uploaded PNG/JPEG/WebP files are validated and bounded before queueing.
 - Opening-frame bytes are converted to a Base64 data URI only in worker memory. The URI is not stored in SQLite or logged.
 - Result downloads require HTTPS, use Hermes' redirect-aware SSRF guard, stream to an exclusive temporary file, enforce a hard byte limit, verify MP4 structure, and rename atomically.
-- The shared Nous OAuth directory is mounted read-only. The bridge acquires Hermes' shared lock and reads the current access token per managed operation; it never refreshes or writes OAuth state.
+- Hermes' authoritative shared Nous OAuth parent directory is mounted read-only from `.../shared/`. Mounting the parent—not the JSON file alone—ensures Hermes' atomic token replacements remain visible. The bridge permits only `nous_auth.{json,lock}` plus the inert legacy `nous-oauth/` directory, acquires Hermes' shared lock, rejects expired/expiring tokens, and reads the current access token per managed operation; it never refreshes or writes OAuth state.
 - Upstream errors are sanitized. Provider URLs, signed media URLs, raw response bodies, tokens, and request payloads are not logged.
 - A local job ID is supplied as the provider idempotency key.
 - Restart during an ambiguous paid submission fails the job closed and never resubmits it automatically.
@@ -112,7 +112,7 @@ Tests use fake managed queue handles and synthetic MP4 payloads. They do not sub
 The image is published as:
 
 ```text
-ghcr.io/reynardtheitfox/flux3-video-bridge:0.2.0
+ghcr.io/reynardtheitfox/flux3-video-bridge:0.2.1
 ```
 
 Production is controlled by Mini. Do not give the static-build host production write credentials. Verify the immutable image digest and GitHub release workflow before changing the running Compose image.

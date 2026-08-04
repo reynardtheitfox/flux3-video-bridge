@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import sys
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -29,12 +30,18 @@ def read_shared_access_token() -> str:
     shared_dir = Path(os.environ.get("HERMES_SHARED_AUTH_DIR", "/nous-shared"))
     if not shared_dir.is_dir():
         raise RuntimeError("Shared Nous OAuth directory is unavailable")
-    allowed = {"nous_auth.json", "nous_auth.lock"}
-    unexpected = [
-        path.name
-        for path in shared_dir.iterdir()
-        if path.name not in allowed or path.is_symlink() or not path.is_file()
-    ]
+    allowed_files = {"nous_auth.json", "nous_auth.lock"}
+    allowed_directories = {"nous-oauth"}
+    unexpected = []
+    for path in shared_dir.iterdir():
+        if path.is_symlink():
+            unexpected.append(path.name)
+        elif path.name in allowed_files and path.is_file():
+            continue
+        elif path.name in allowed_directories and path.is_dir():
+            continue
+        else:
+            unexpected.append(path.name)
     if unexpected:
         raise RuntimeError("Shared Nous OAuth directory contains unexpected files")
     shared_path = shared_dir / "nous_auth.json"
@@ -49,6 +56,17 @@ def read_shared_access_token() -> str:
         access_token = state.get("access_token") if isinstance(state, dict) else None
         if not isinstance(access_token, str) or not access_token.strip():
             raise RuntimeError("Shared Nous OAuth store is incomplete")
+        expires_at = state.get("expires_at")
+        if not isinstance(expires_at, str) or not expires_at.strip():
+            raise RuntimeError("Shared Nous OAuth store has no token expiry")
+        try:
+            expires = datetime.fromisoformat(expires_at.strip().replace("Z", "+00:00"))
+        except ValueError:
+            raise RuntimeError("Shared Nous OAuth store has invalid token expiry") from None
+        if expires.tzinfo is None:
+            expires = expires.replace(tzinfo=UTC)
+        if expires.astimezone(UTC) <= datetime.now(UTC) + timedelta(seconds=120):
+            raise RuntimeError("Shared Nous OAuth access token is expired or expiring")
         return access_token.strip()
 
 

@@ -203,7 +203,7 @@ def create_app(settings: Settings | None = None, upstream: Any | None = None) ->
 
     app = FastAPI(
         title="Nous Managed Video Bridge",
-        version="0.2.0",
+        version="0.2.1",
         docs_url=None,
         redoc_url=None,
         openapi_url=None,

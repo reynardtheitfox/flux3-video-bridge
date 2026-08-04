@@ -26,16 +26,45 @@ def test_shared_auth_allowlist_is_enforced(monkeypatch, tmp_path) -> None:
         bootstrap_profile_from_shared_store()
 
 
+def test_shared_auth_allows_legacy_nested_store_directory(monkeypatch, tmp_path) -> None:
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    (shared / "nous-oauth").mkdir()
+    (shared / "nous_auth.lock").write_text("")
+    (shared / "nous_auth.json").write_text(
+        '{"access_token":"current-access","refresh_token":"must-stay-shared",'
+        '"expires_at":"2099-01-01T00:00:00+00:00"}'
+    )
+    monkeypatch.setenv("HERMES_SHARED_AUTH_DIR", str(shared))
+
+    assert read_shared_access_token() == "current-access"
+
+
 def test_reads_current_shared_access_token_without_copying_refresh_token(monkeypatch, tmp_path) -> None:
     shared = tmp_path / "shared"
     shared.mkdir()
     (shared / "nous_auth.lock").write_text("")
     (shared / "nous_auth.json").write_text(
-        '{"access_token":"current-access","refresh_token":"must-stay-shared"}'
+        '{"access_token":"current-access","refresh_token":"must-stay-shared",'
+        '"expires_at":"2099-01-01T00:00:00+00:00"}'
     )
     monkeypatch.setenv("HERMES_SHARED_AUTH_DIR", str(shared))
 
     assert read_shared_access_token() == "current-access"
+
+
+def test_rejects_expired_shared_access_token(monkeypatch, tmp_path) -> None:
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    (shared / "nous_auth.lock").write_text("")
+    (shared / "nous_auth.json").write_text(
+        '{"access_token":"expired-access","refresh_token":"must-stay-shared",'
+        '"expires_at":"2000-01-01T00:00:00+00:00"}'
+    )
+    monkeypatch.setenv("HERMES_SHARED_AUTH_DIR", str(shared))
+
+    with pytest.raises(RuntimeError, match="expired"):
+        read_shared_access_token()
 
 
 @pytest.mark.asyncio
