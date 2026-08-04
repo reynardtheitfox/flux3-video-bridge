@@ -111,7 +111,7 @@ class NousFalVideoClient:
             "prompt": request.prompt,
             "resolution": request.resolution,
             "duration": str(request.duration),
-            "generate_audio_switch": request.generate_audio,
+            "generate_audio": request.generate_audio,
         }
         if image_url is not None:
             payload["image_url"] = image_url
