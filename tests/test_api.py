@@ -129,6 +129,43 @@ async def test_comfyui_image_to_video_lifecycle(client) -> None:
 
 
 @pytest.mark.asyncio
+async def test_marinara_test_video_placeholder_queues_text_to_video(client) -> None:
+    session, upstream, _settings = client
+
+    queued = await session.post(
+        "/fox-secret/prompt",
+        json={
+            "prompt": {
+                "1": {
+                    "class_type": "HermesFlux3Video",
+                    "inputs": {
+                        "prompt": "A cinematic plate of spaghetti",
+                        "duration_seconds": "5",
+                        "aspect_ratio": "16:9",
+                        "resolution": "720p",
+                        "generate_audio": True,
+                        "grounding": True,
+                        "image": "%reference_image_name%",
+                    },
+                }
+            }
+        },
+    )
+
+    assert queued.status_code == 200
+    for _ in range(100):
+        if upstream.submitted:
+            break
+        await asyncio.sleep(0.01)
+
+    assert upstream.submitted
+    request, image, image_mime = upstream.submitted[0]
+    assert request.mode == "text_to_video"
+    assert image is None
+    assert image_mime is None
+
+
+@pytest.mark.asyncio
 async def test_secret_prefix_is_required(client) -> None:
     session, _upstream, _settings = client
     assert (await session.get("/history/not-a-job")).status_code == 404
