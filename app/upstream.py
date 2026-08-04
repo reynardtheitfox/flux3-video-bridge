@@ -16,7 +16,6 @@ import httpx
 from app.workflow import Flux3Request
 
 logger = logging.getLogger("flux3-video-bridge.upstream")
-PIXVERSE_MODEL = "pixverse-v6"
 PIXVERSE_TEXT_ENDPOINT = "fal-ai/pixverse/v6/text-to-video"
 PIXVERSE_IMAGE_ENDPOINT = "fal-ai/pixverse/v6/image-to-video"
 
@@ -87,27 +86,14 @@ class NousFalVideoClient:
             image_url = NousFalVideoClient._data_uri(image, image_mime)
             endpoint = PIXVERSE_IMAGE_ENDPOINT
 
-        try:
-            from plugins.video_gen.fal import FAL_FAMILIES, _build_payload
-
-            family = FAL_FAMILIES[PIXVERSE_MODEL]
-            payload = _build_payload(
-                family,
-                prompt=request.prompt,
-                image_url=image_url,
-                duration=request.duration,
-                aspect_ratio=request.aspect_ratio,
-                resolution=request.resolution,
-                negative_prompt=None,
-                audio=request.generate_audio,
-                seed=None,
-            )
-            if "generate_audio" in payload:
-                payload["generate_audio_switch"] = payload.pop("generate_audio")
-        except UpstreamError:
-            raise
-        except Exception:
-            raise UpstreamError("Hermes PixVerse provider contract is unavailable") from None
+        payload: dict[str, Any] = {
+            "prompt": request.prompt,
+            "resolution": request.resolution,
+            "duration": str(request.duration),
+            "generate_audio_switch": request.generate_audio,
+        }
+        if image_url is not None:
+            payload["image_url"] = image_url
         return endpoint, payload
 
     @staticmethod
