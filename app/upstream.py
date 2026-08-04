@@ -94,6 +94,8 @@ class NousFalVideoClient:
         }
         if image_url is not None:
             payload["image_url"] = image_url
+        else:
+            payload["aspect_ratio"] = request.aspect_ratio
         return endpoint, payload
 
     @staticmethod

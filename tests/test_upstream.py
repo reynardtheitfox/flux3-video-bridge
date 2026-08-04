@@ -73,6 +73,7 @@ async def test_uses_hermes_managed_fal_text_to_video_contract(monkeypatch, tmp_p
         "endpoint": "fal-ai/pixverse/v6/text-to-video",
         "payload": {
             "prompt": "A red fox turns toward the camera",
+            "aspect_ratio": "16:9",
             "resolution": "720p",
             "duration": "5",
             "generate_audio_switch": True,
