@@ -1,6 +1,6 @@
 services:
   flux3-video-bridge:
-    image: ghcr.io/reynardtheitfox/flux3-video-bridge:0.1.1
+    image: ghcr.io/reynardtheitfox/flux3-video-bridge:0.1.2
     container_name: flux3-video-bridge
     restart: unless-stopped
     environment:
@@ -13,13 +13,21 @@ services:
       HERMES_HOME: /config/hermes
       HERMES_SHARED_AUTH_DIR: /nous-shared
     volumes:
-      - /mnt/cache/appdata/flux3-video-bridge:/config
+      - /mnt/cache/appdata/nous-bridge/config:/config
       - /mnt/cache/appdata/hermes-agent/shared/nous-oauth:/nous-shared:ro
     networks:
       br0:
         ipv4_address: 192.168.8.82
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
     mem_limit: 512m
     cpus: 1.0
     labels:
