@@ -33,6 +33,19 @@ def test_parses_marinara_flux3_video_node() -> None:
     assert request.mode == "image_to_video"
 
 
+def test_parses_new_generic_video_node() -> None:
+    request = parse_flux3_workflow(
+        {
+            "1": {
+                "class_type": "HermesVideoGenerate",
+                "inputs": {"prompt": "A white fox waves", "duration_seconds": 5},
+            }
+        }
+    )
+
+    assert request.prompt == "A white fox waves"
+
+
 def test_accepts_marinara_integer_duration_placeholder_string() -> None:
     request = parse_flux3_workflow(
         {
@@ -65,7 +78,7 @@ def test_unresolved_marinara_reference_placeholder_selects_text_to_video() -> No
 
 
 def test_rejects_workflow_without_bridge_node() -> None:
-    with pytest.raises(WorkflowError, match="HermesFlux3Video"):
+    with pytest.raises(WorkflowError, match="HermesVideoGenerate"):
         parse_flux3_workflow({"1": {"class_type": "KSampler", "inputs": {}}})
 
 
@@ -77,5 +90,29 @@ def test_rejects_out_of_range_duration() -> None:
         }
     }
 
-    with pytest.raises(WorkflowError, match="between 5 and 20"):
+    with pytest.raises(WorkflowError, match="between 5 and 15"):
+        parse_flux3_workflow(workflow)
+
+
+def test_rejects_duration_above_pixverse_limit() -> None:
+    workflow = {
+        "1": {
+            "class_type": "HermesFlux3Video",
+            "inputs": {"prompt": "move", "duration_seconds": 16},
+        }
+    }
+
+    with pytest.raises(WorkflowError, match="between 5 and 15"):
+        parse_flux3_workflow(workflow)
+
+
+def test_rejects_prompt_above_pixverse_utf8_byte_limit() -> None:
+    workflow = {
+        "1": {
+            "class_type": "HermesFlux3Video",
+            "inputs": {"prompt": "🦊" * 513, "duration_seconds": 5},
+        }
+    }
+
+    with pytest.raises(WorkflowError, match="2048 UTF-8 bytes"):
         parse_flux3_workflow(workflow)

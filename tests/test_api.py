@@ -25,22 +25,20 @@ def test_settings_reject_non_positive_lifecycle_controls(tmp_path) -> None:
 class FakeUpstream:
     def __init__(self) -> None:
         self.submitted: list[tuple[object, bytes | None, str | None]] = []
-        self.poll_count = 0
 
-    async def submit(self, request: object, image: bytes | None, image_mime: str | None) -> str:
-        self.submitted.append((request, image, image_mime))
-        return "upstream-123"
-
-    async def poll(self, upstream_id: str) -> dict:
-        assert upstream_id == "upstream-123"
-        self.poll_count += 1
-        if self.poll_count == 1:
-            return {"status": "Generating"}
-        return {"status": "Ready", "video_url": "https://cdn.example/video.mp4"}
-
-    async def download_to(self, url: str, destination: Path, max_bytes: int) -> None:
-        assert url == "https://cdn.example/video.mp4"
+    async def generate_to(
+        self,
+        request: object,
+        image: bytes | None,
+        image_mime: str | None,
+        destination: Path,
+        max_bytes: int,
+        *,
+        idempotency_key: str,
+    ) -> None:
+        assert idempotency_key
         assert max_bytes >= len(MP4)
+        self.submitted.append((request, image, image_mime))
         await anyio.Path(destination).write_bytes(MP4)
 
 
@@ -185,8 +183,8 @@ async def test_marinara_comfyui_discovery_is_narrow(client) -> None:
     assert stats.json()["system"]["os"] == "linux"
 
     expected = {
-        "CheckpointLoaderSimple": ("ckpt_name", ["flux3-video"]),
-        "UNETLoader": ("unet_name", ["flux3-video"]),
+        "CheckpointLoaderSimple": ("ckpt_name", ["pixverse-v6"]),
+        "UNETLoader": ("unet_name", ["pixverse-v6"]),
         "LoraLoader": ("lora_name", []),
     }
     for node_name, (input_name, choices) in expected.items():
@@ -204,7 +202,7 @@ async def test_marinara_comfyui_discovery_is_narrow(client) -> None:
 @pytest.mark.asyncio
 async def test_openrouter_routes_require_bearer(client) -> None:
     session, _upstream, _settings = client
-    request = {"model": "bfl/flux-3", "prompt": "A fox walks", "duration": 5}
+    request = {"model": "pixverse-v6", "prompt": "A fox walks", "duration": 5}
 
     assert (await session.post("/v1/videos", json=request)).status_code == 401
     accepted = await session.post(
@@ -214,6 +212,14 @@ async def test_openrouter_routes_require_bearer(client) -> None:
     )
     assert accepted.status_code == 200
     assert accepted.json()["id"]
+
+    unsupported = await session.post(
+        "/v1/videos",
+        json={**request, "model": "premium-model"},
+        headers={"Authorization": "Bearer test-local-key"},
+    )
+    assert unsupported.status_code == 400
+    assert unsupported.json()["detail"] == "model must be pixverse-v6"
 
 
 @pytest.mark.asyncio

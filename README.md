@@ -1,61 +1,132 @@
-# Nous FLUX 3 Video Bridge
+# Nous Managed Video Bridge
 
-A narrow LAN sidecar that translates Marinara Engine's local ComfyUI video protocol (and an OpenRouter-like `/v1/videos` API) into the Nous-managed FLUX 3 Tool Gateway used by Hermes Agent.
+A narrow LAN sidecar that translates Marinara Engine's local ComfyUI video protocol (plus a deliberately small OpenRouter-like `/v1/videos` API) into Hermes Agent's Nous-managed FAL video queue.
+
+Release `0.2.0` is pinned to **PixVerse v6**. It does not use the retired FLUX 3 promotional gateway and cannot select premium FAL video families.
+
+## Why PixVerse v6
+
+PixVerse v6 is Hermes' default cheap-tier FAL family and supports both text-to-video and image-to-video, 1–15 second clips, 360p–1080p output, negative prompts at the provider level, and generated audio. The bridge deliberately narrows that surface to 5–15 seconds, 720p/1080p, and Marinara's 16:9/9:16 workflow contract.
+
+For recurring furry or other stylized characters, use **image-to-video** with a clean canonical character image. Text-to-video is useful for one-offs and connection testing but is not an identity system.
+
+## Request flow
+
+```text
+Marinara Engine
+  -> secret-prefixed LAN ComfyUI compatibility API
+  -> validated persistent local job
+  -> Hermes' PixVerse payload contract
+  -> Nous-managed fal-queue
+  -> bounded SSRF-safe MP4 download
+  -> Marinara history/view response
+```
+
+The bridge calls the deterministic video provider directly. It does not invoke an LLM, expose a general Hermes tool runner, or permit arbitrary ComfyUI workflows.
 
 ## Security model
 
-- The ComfyUI facade is hidden behind a random URL prefix because Marinara does not send an API key to local ComfyUI.
-- OpenRouter-like endpoints require a constant-time checked bearer token.
-- The container receives no copied static Nous credential or refresh token. It mounts only the dedicated `shared/nous-oauth` directory read-only, takes Hermes' shared lock, and reads the current access token for every gateway call. Hermes remains the sole refresh authority.
-- Inputs are limited to PNG/JPEG/WebP, 10 MiB, and sanitized generated filenames.
-- Results must be MP4, are capped at 200 MiB, and expire after 48 hours.
-- One worker serializes generations; queue capacity defaults to five.
-- No access logs, prompts, bearer tokens, signed URLs, or OAuth tokens are logged.
-- Deploy only on LAN; do not publish port 8650 through Nginx Proxy Manager.
+- LAN-only service; do not publish port `8650`, place it behind Nginx Proxy Manager, or forward it through the router.
+- Secret-prefixed ComfyUI routes and bearer-authenticated `/v1/videos` routes.
+- Exactly one allowlisted workflow node: `HermesVideoGenerate` (legacy `HermesFlux3Video` remains accepted only for migration).
+- Exactly one billable model: `pixverse-v6`.
+- Uploaded PNG/JPEG/WebP files are validated and bounded before queueing.
+- Opening-frame bytes are converted to a Base64 data URI only in worker memory. The URI is not stored in SQLite or logged.
+- Result downloads require HTTPS, use Hermes' redirect-aware SSRF guard, stream to an exclusive temporary file, enforce a hard byte limit, verify MP4 structure, and rename atomically.
+- The shared Nous OAuth directory is mounted read-only. The bridge acquires Hermes' shared lock and reads the current access token per managed operation; it never refreshes or writes OAuth state.
+- Upstream errors are sanitized. Provider URLs, signed media URLs, raw response bodies, tokens, and request payloads are not logged.
+- A local job ID is supplied as the provider idempotency key.
+- Restart during an ambiguous paid submission fails the job closed and never resubmits it automatically.
+- The container runs as UID:GID `1000:10000`, drops capabilities after initialization, and uses a read-only root filesystem in production.
 
-## Marinara configuration
+## Marinara Engine configuration
 
-Create a **Video Generation** connection:
+Use **Video Generation -> ComfyUI**.
 
-- Service: `ComfyUI`
-- Base URL: `http://192.168.8.82:8650/<BRIDGE_URL_PREFIX>`
-- Model: `flux-3`
-- Resolution: `720p`
-- Duration: `5`–`20` seconds
-- Workflow: paste [`marinara-workflow.json`](marinara-workflow.json)
+- **Base URL:** the full private bridge URL, including the secret prefix
+- **API key:** blank for the prefixed ComfyUI connection
+- **Model:** manually enter `pixverse-v6`
+- **Fetch Models:** do not use it with Marinara v2.4.0; that version rejects LAN video-discovery URLs before sending the request
+- **Workflow:** paste `marinara-workflow.json` as API-format JSON
 
-The workflow uses `%reference_image_name%`, so scene/gallery image-to-video uploads the literal opening frame. Text-only requests are also accepted when no image is supplied.
+```json
+{
+  "1": {
+    "class_type": "HermesVideoGenerate",
+    "inputs": {
+      "prompt": "%prompt%",
+      "duration_seconds": "%duration_seconds%",
+      "aspect_ratio": "16:9",
+      "resolution": "720p",
+      "generate_audio": true,
+      "image": "%reference_image_name%"
+    }
+  }
+}
+```
 
-## Routes
+Marinara's unresolved literal `%reference_image_name%` is treated as no image for its text-only test request. Any other image name must match a validated upload belonging to that request lifecycle.
 
-- `GET /healthz`
-- `POST /<prefix>/upload/image`
-- `POST /<prefix>/prompt`
-- `GET /<prefix>/history/{job_id}`
-- `GET /<prefix>/view?...`
-- `POST /v1/videos` (bearer auth)
-- `GET /v1/videos/{job_id}` (bearer auth)
-- `GET /v1/videos/{job_id}/content` (bearer auth)
+> **Billing warning:** Marinara's **Test Video** button submits a real provider request. Deployment and health checks do not press it automatically.
 
-## Deployment
+## Character workflow
 
-1. Copy `.env.example` to `.env` and generate two independent URL-safe random values of at least 24 characters.
-2. Create `/mnt/cache/appdata/hermes-agent/shared/nous-oauth`, move `nous_auth.json` and `nous_auth.lock` into it, and set `HERMES_SHARED_AUTH_DIR=/opt/data/shared/nous-oauth` on the main Hermes container. Hermes owns refresh and keeps the access token current.
-3. Mount only that OAuth directory read-only at `/nous-shared`; bridge startup rejects unexpected files and symlinks in it.
-4. Deploy `docker-compose.yml` on Mini's external `br0` network.
-5. Confirm `192.168.8.82` remains free immediately before deployment.
-6. Verify `http://192.168.8.82:8650/healthz` from Tower/Marinara.
+For better furry/anthropomorphic identity continuity:
+
+1. Start with one high-resolution image of the exact character in the intended rendering style and shot framing.
+2. Keep species, markings, muzzle shape, eye color, hairstyle, clothing, and accessories visible and unambiguous.
+3. Ask primarily for motion: body action, facial motion, secondary fur/clothing motion, camera movement, and lighting changes.
+4. Keep the first clip to 5 seconds and use restrained movement while validating identity.
+5. Reuse the same canonical image or a deliberately generated next keyframe across related shots.
+
+Example image-to-video motion prompt:
+
+```text
+The anthropomorphic arctic fox looks toward camera, gives a small confident smile, and gently flicks his black-tipped tail. His messy black hair and gray hoodie move subtly in a soft breeze. Preserve the exact white-and-black fur markings, yellow eyes, rectangular black glasses, body proportions, clothing, and clean stylized 3D character design from the opening frame. Slow cinematic push-in, stable anatomy, natural restrained motion, warm evening rim light.
+```
+
+## Required environment
+
+```dotenv
+BRIDGE_URL_PREFIX=/use-a-long-random-prefix
+BRIDGE_API_KEY=use-a-separate-long-random-bearer-token
+BRIDGE_DATA_DIR=/config/bridge
+HERMES_HOME=/config/hermes
+HERMES_SHARED_AUTH_DIR=/nous-shared
+```
+
+Keep `.env` and deployment Compose files mode `0600`. Do not record real secret values in documentation, source control, screenshots, or support logs.
 
 ## Development
 
 ```bash
-uv sync --dev
+uv sync --dev --frozen
 uv run pytest
 uv run ruff check app tests
 ```
 
-The Docker image is based on a digest-pinned Hermes Agent image and runs Uvicorn as the unprivileged `hermes` account with UID/GID `1000:10000`. UID 1000 intentionally matches the Hermes Agent process that owns the rotating, owner-only (`0600`) OAuth files; the bridge receives that directory read-only and cannot refresh or modify credentials.
+Tests use fake managed queue handles and synthetic MP4 payloads. They do not submit paid video jobs.
 
-For Marinara video connections, the secret-prefixed compatibility surface also provides read-only ComfyUI discovery metadata (`system_stats` and the three loader `object_info` routes Marinara queries). These endpoints advertise only the synthetic `flux3-video` selector and do not enable arbitrary ComfyUI nodes or workflow execution.
+## Deployment
 
-Marinara's built-in Test Video request has no reference image. The shipped workflow keeps `%reference_image_name%` for normal image-to-video requests; when Marinara leaves that exact placeholder unresolved, the bridge treats it as absent and safely selects text-to-video instead.
+The image is published as:
+
+```text
+ghcr.io/reynardtheitfox/flux3-video-bridge:0.2.0
+```
+
+Production is controlled by Mini. Do not give the static-build host production write credentials. Verify the immutable image digest and GitHub release workflow before changing the running Compose image.
+
+Health check:
+
+```bash
+curl --fail --silent http://192.168.8.82:8650/healthz
+```
+
+Expected shape:
+
+```json
+{"status":"ok","active_jobs":0,"worker_running":true}
+```
+
+A healthy response verifies the local service only; it does not submit a provider request or prove a paid generation completed.

@@ -18,12 +18,11 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.config import Settings
 from app.store import JobStore
-from app.upstream import NousFlux3Client, UpstreamError
+from app.upstream import NousFalVideoClient, UpstreamError
 from app.workflow import Flux3Request, WorkflowError, parse_flux3_workflow
 
 logger = logging.getLogger("flux3-video-bridge")
-TERMINAL_FAILURES = {"error", "failed", "cancelled", "expired", "request moderated", "content moderated"}
-READY_STATUSES = {"ready", "completed", "succeeded", "success"}
+
 
 
 class RequestBodyLimitMiddleware:
@@ -125,57 +124,49 @@ def create_app(settings: Settings | None = None, upstream: Any | None = None) ->
         job = store.get(job_id)
         if job is None or job["status"] not in {"pending", "submitting", "in_progress"}:
             return
-        if job["status"] == "submitting" and not job.get("upstream_id"):
+        if job["status"] in {"submitting", "in_progress"}:
             store.update(
                 job_id,
                 status="failed",
                 error=(
-                    "Bridge restarted while FLUX 3 submission state was unknown; "
+                    "Bridge restarted while managed FAL submission state was unknown; "
                     "the job was not resubmitted to avoid duplicate billing"
                 ),
             )
             return
         try:
             request = _request_from_dict(job["request"])
-            upstream_id = job.get("upstream_id")
-            if not upstream_id:
-                image: bytes | None = None
-                image_mime: str | None = None
-                if job.get("upload_name"):
-                    image_path = store.upload_dir / Path(str(job["upload_name"])).name
-                    image = image_path.read_bytes()
-                    detected = _image_type(image)
-                    if detected is None:
-                        raise RuntimeError("Uploaded opening frame is no longer a valid image")
-                    image_mime = detected[1]
-                store.update(job_id, status="submitting")
-                upstream_id = await resolved_upstream.submit(request, image, image_mime)
-                store.update(job_id, status="in_progress", upstream_id=upstream_id)
+            image: bytes | None = None
+            image_mime: str | None = None
+            if job.get("upload_name"):
+                image_path = store.upload_dir / Path(str(job["upload_name"])).name
+                image = image_path.read_bytes()
+                detected = _image_type(image)
+                if detected is None:
+                    raise RuntimeError("Uploaded opening frame is no longer a valid image")
+                image_mime = detected[1]
 
-            while True:
-                result = await resolved_upstream.poll(str(upstream_id))
-                status = str(result.get("status", "unknown")).strip().lower()
-                if status in READY_STATUSES:
-                    video_url = result.get("video_url")
-                    if not isinstance(video_url, str) or not video_url:
-                        raise RuntimeError("FLUX 3 completed without a video URL")
-                    filename = f"{job_id}.mp4"
-                    destination = store.result_dir / filename
-                    temp = destination.with_suffix(".tmp")
-                    async_temp = anyio.Path(temp)
-                    await async_temp.unlink(missing_ok=True)
-                    try:
-                        await resolved_upstream.download_to(video_url, temp, settings.max_video_bytes)
-                        if not await _is_mp4(temp):
-                            raise RuntimeError("FLUX 3 returned a non-MP4 result")
-                        await async_temp.replace(destination)
-                    finally:
-                        await async_temp.unlink(missing_ok=True)
-                    store.update(job_id, status="completed", result_filename=filename)
-                    return
-                if status in TERMINAL_FAILURES:
-                    raise RuntimeError(str(result.get("error") or f"FLUX 3 generation {status}"))
-                await asyncio.sleep(settings.poll_interval_seconds)
+            filename = f"{job_id}.mp4"
+            destination = store.result_dir / filename
+            temp = destination.with_suffix(".tmp")
+            async_temp = anyio.Path(temp)
+            await async_temp.unlink(missing_ok=True)
+            store.update(job_id, status="submitting")
+            try:
+                await resolved_upstream.generate_to(
+                    request,
+                    image,
+                    image_mime,
+                    temp,
+                    settings.max_video_bytes,
+                    idempotency_key=job_id,
+                )
+                if not await _is_mp4(temp):
+                    raise RuntimeError("Managed FAL returned a non-MP4 result")
+                await async_temp.replace(destination)
+            finally:
+                await async_temp.unlink(missing_ok=True)
+            store.update(job_id, status="completed", result_filename=filename)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -201,7 +192,7 @@ def create_app(settings: Settings | None = None, upstream: Any | None = None) ->
         settings.data_dir.mkdir(parents=True, exist_ok=True)
         store.cleanup(time.time() - settings.retention_hours * 3600)
         if resolved_upstream is None:
-            resolved_upstream = NousFlux3Client()
+            resolved_upstream = NousFalVideoClient()
         worker_task = asyncio.create_task(worker(), name="flux3-video-worker")
         for active_id in store.active_ids():
             queue.put_nowait(active_id)
@@ -211,8 +202,8 @@ def create_app(settings: Settings | None = None, upstream: Any | None = None) ->
             await asyncio.gather(worker_task, return_exceptions=True)
 
     app = FastAPI(
-        title="Nous FLUX 3 Video Bridge",
-        version="0.1.6",
+        title="Nous Managed Video Bridge",
+        version="0.2.0",
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
@@ -259,7 +250,7 @@ def create_app(settings: Settings | None = None, upstream: Any | None = None) ->
                 "output_name": [],
                 "name": node_name,
                 "display_name": node_name,
-                "description": "FLUX 3 bridge compatibility metadata",
+                "description": "Nous-managed PixVerse bridge compatibility metadata",
                 "category": "loaders",
                 "output_node": False,
             }
@@ -267,11 +258,11 @@ def create_app(settings: Settings | None = None, upstream: Any | None = None) ->
 
     @app.get(f"{prefix}/object_info/CheckpointLoaderSimple")
     async def comfyui_checkpoint_info() -> dict[str, object]:
-        return comfyui_loader_info("CheckpointLoaderSimple", "ckpt_name", ["flux3-video"])
+        return comfyui_loader_info("CheckpointLoaderSimple", "ckpt_name", ["pixverse-v6"])
 
     @app.get(f"{prefix}/object_info/UNETLoader")
     async def comfyui_unet_info() -> dict[str, object]:
-        return comfyui_loader_info("UNETLoader", "unet_name", ["flux3-video"])
+        return comfyui_loader_info("UNETLoader", "unet_name", ["pixverse-v6"])
 
     @app.get(f"{prefix}/object_info/LoraLoader")
     async def comfyui_lora_info() -> dict[str, object]:
@@ -350,6 +341,9 @@ def create_app(settings: Settings | None = None, upstream: Any | None = None) ->
     async def openrouter_create(request: Request, authorization: str | None = Header(None)) -> dict[str, str]:
         require_bearer(authorization)
         payload = await _read_json_object(request)
+        model = payload.get("model", "pixverse-v6")
+        if model != "pixverse-v6":
+            raise HTTPException(status_code=400, detail="model must be pixverse-v6")
         duration = payload.get("duration", 10)
         workflow = {
             "1": {
