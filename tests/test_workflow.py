@@ -46,6 +46,24 @@ def test_accepts_marinara_integer_duration_placeholder_string() -> None:
     assert request.duration == 8
 
 
+def test_unresolved_marinara_reference_placeholder_selects_text_to_video() -> None:
+    request = parse_flux3_workflow(
+        {
+            "1": {
+                "class_type": "HermesFlux3Video",
+                "inputs": {
+                    "prompt": "A fox runs",
+                    "duration_seconds": "8",
+                    "image": "%reference_image_name%",
+                },
+            }
+        }
+    )
+
+    assert request.image_name is None
+    assert request.mode == "text_to_video"
+
+
 def test_rejects_workflow_without_bridge_node() -> None:
     with pytest.raises(WorkflowError, match="HermesFlux3Video"):
         parse_flux3_workflow({"1": {"class_type": "KSampler", "inputs": {}}})

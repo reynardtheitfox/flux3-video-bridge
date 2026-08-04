@@ -212,7 +212,7 @@ def create_app(settings: Settings | None = None, upstream: Any | None = None) ->
 
     app = FastAPI(
         title="Nous FLUX 3 Video Bridge",
-        version="0.1.5",
+        version="0.1.6",
         docs_url=None,
         redoc_url=None,
         openapi_url=None,

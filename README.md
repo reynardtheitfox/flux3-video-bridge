@@ -57,3 +57,5 @@ uv run ruff check app tests
 The Docker image is based on a digest-pinned Hermes Agent image and runs Uvicorn as the unprivileged `hermes` account with UID/GID `1000:10000`. UID 1000 intentionally matches the Hermes Agent process that owns the rotating, owner-only (`0600`) OAuth files; the bridge receives that directory read-only and cannot refresh or modify credentials.
 
 For Marinara video connections, the secret-prefixed compatibility surface also provides read-only ComfyUI discovery metadata (`system_stats` and the three loader `object_info` routes Marinara queries). These endpoints advertise only the synthetic `flux3-video` selector and do not enable arbitrary ComfyUI nodes or workflow execution.
+
+Marinara's built-in Test Video request has no reference image. The shipped workflow keeps `%reference_image_name%` for normal image-to-video requests; when Marinara leaves that exact placeholder unresolved, the bridge treats it as absent and safely selects text-to-video instead.

@@ -67,6 +67,8 @@ def parse_flux3_workflow(workflow: object) -> Flux3Request:
         raise WorkflowError("resolution must be 720p")
 
     image_name = inputs.get("image") or inputs.get("input_image")
+    if image_name == "%reference_image_name%":
+        image_name = None
     if image_name is not None and (not isinstance(image_name, str) or not image_name.strip()):
         raise WorkflowError("image must be a non-empty uploaded filename")
 
