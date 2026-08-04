@@ -39,6 +39,14 @@ jobs:
       - name: Verify pinned runtime contract
         if: github.event_name == 'pull_request'
         run: |
+          docker run --rm --entrypoint sh flux3-video-bridge:ci -c \
+            'test "$(id -u hermes)" = 1000 && test "$(id -g hermes)" = 10000'
+          auth_dir="$(mktemp -d)"
+          chmod 0777 "$auth_dir"
+          trap 'rm -rf "$auth_dir"' EXIT
+          docker run --rm --entrypoint /command/s6-setuidgid \
+            -v "$auth_dir:/nous-shared:ro" flux3-video-bridge:ci \
+            hermes sh -c 'test ! -w /nous-shared'
           docker run --rm --entrypoint /opt/hermes/.venv/bin/python flux3-video-bridge:ci -c \
             "from importlib.metadata import version; expected={'anyio':'4.12.1','fastapi':'0.133.1','httpx':'0.28.1','python-multipart':'0.0.32','uvicorn':'0.41.0'}; assert all(version(k)==v for k,v in expected.items()); from tools.managed_tool_gateway import managed_vendor_endpoints; from tools.url_safety import create_ssrf_safe_async_client"
       - uses: docker/login-action@v3
@@ -53,7 +61,7 @@ jobs:
         with:
           images: ghcr.io/reynardtheitfox/flux3-video-bridge
           tags: |
-            type=raw,value=0.1.3
+            type=raw,value=0.1.4
             type=raw,value=latest,enable={{is_default_branch}}
             type=sha,prefix=sha-
             type=ref,event=tag

@@ -54,4 +54,4 @@ uv run pytest
 uv run ruff check app tests
 ```
 
-The Docker image is based on a digest-pinned Hermes Agent image and runs Uvicorn as the image's unprivileged `hermes` user (UID 10000).
+The Docker image is based on a digest-pinned Hermes Agent image and runs Uvicorn as the unprivileged `hermes` account with UID/GID `1000:10000`. UID 1000 intentionally matches the Hermes Agent process that owns the rotating, owner-only (`0600`) OAuth files; the bridge receives that directory read-only and cannot refresh or modify credentials.
