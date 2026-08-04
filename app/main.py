@@ -212,7 +212,7 @@ def create_app(settings: Settings | None = None, upstream: Any | None = None) ->
 
     app = FastAPI(
         title="Nous FLUX 3 Video Bridge",
-        version="0.1.0",
+        version="0.1.5",
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
@@ -242,6 +242,40 @@ def create_app(settings: Settings | None = None, upstream: Any | None = None) ->
             "active_jobs": store.active_count(),
             "worker_running": bool(worker_task and not worker_task.done()),
         }
+
+    @app.get(prefix)
+    async def comfyui_root() -> dict[str, str]:
+        return {"status": "ok", "service": "flux3-video-bridge"}
+
+    @app.get(f"{prefix}/system_stats")
+    async def comfyui_system_stats() -> dict[str, object]:
+        return {"system": {"os": "linux"}, "devices": []}
+
+    def comfyui_loader_info(node_name: str, input_name: str, choices: list[str]) -> dict[str, object]:
+        return {
+            node_name: {
+                "input": {"required": {input_name: [choices]}},
+                "output": [],
+                "output_name": [],
+                "name": node_name,
+                "display_name": node_name,
+                "description": "FLUX 3 bridge compatibility metadata",
+                "category": "loaders",
+                "output_node": False,
+            }
+        }
+
+    @app.get(f"{prefix}/object_info/CheckpointLoaderSimple")
+    async def comfyui_checkpoint_info() -> dict[str, object]:
+        return comfyui_loader_info("CheckpointLoaderSimple", "ckpt_name", ["flux3-video"])
+
+    @app.get(f"{prefix}/object_info/UNETLoader")
+    async def comfyui_unet_info() -> dict[str, object]:
+        return comfyui_loader_info("UNETLoader", "unet_name", ["flux3-video"])
+
+    @app.get(f"{prefix}/object_info/LoraLoader")
+    async def comfyui_lora_info() -> dict[str, object]:
+        return comfyui_loader_info("LoraLoader", "lora_name", [])
 
     @app.post(f"{prefix}/upload/image")
     async def upload_image(

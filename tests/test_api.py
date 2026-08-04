@@ -136,6 +136,31 @@ async def test_secret_prefix_is_required(client) -> None:
 
 
 @pytest.mark.asyncio
+async def test_marinara_comfyui_discovery_is_narrow(client) -> None:
+    session, _upstream, _settings = client
+
+    root = await session.get("/fox-secret")
+    assert root.status_code == 200
+    assert root.json() == {"status": "ok", "service": "flux3-video-bridge"}
+
+    stats = await session.get("/fox-secret/system_stats")
+    assert stats.status_code == 200
+    assert stats.json()["system"]["os"] == "linux"
+
+    expected = {
+        "CheckpointLoaderSimple": ("ckpt_name", ["flux3-video"]),
+        "UNETLoader": ("unet_name", ["flux3-video"]),
+        "LoraLoader": ("lora_name", []),
+    }
+    for node_name, (input_name, choices) in expected.items():
+        response = await session.get(f"/fox-secret/object_info/{node_name}")
+        assert response.status_code == 200
+        assert response.json()[node_name]["input"]["required"][input_name][0] == choices
+
+    assert (await session.get("/fox-secret/object_info/ArbitraryNode")).status_code == 404
+
+
+@pytest.mark.asyncio
 async def test_openrouter_routes_require_bearer(client) -> None:
     session, _upstream, _settings = client
     request = {"model": "bfl/flux-3", "prompt": "A fox walks", "duration": 5}
