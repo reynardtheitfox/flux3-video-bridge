@@ -3,6 +3,14 @@ FROM nousresearch/hermes-agent@sha256:4f7d7eda82decf9a11bf018a0924f91e2b795ff14a
 USER root
 WORKDIR /opt/flux3-video-bridge
 RUN usermod --uid 1000 hermes
+RUN uv pip install --python /opt/hermes/.venv/bin/python \
+    anyio==4.12.1 \
+    fal-client==0.13.1 \
+    fastapi==0.141.1 \
+    httpx==0.28.1 \
+    python-multipart==0.0.32 \
+    starlette==1.3.1 \
+    uvicorn==0.41.0
 COPY --chown=hermes:hermes app/ ./app/
 COPY --chmod=0755 docker-entrypoint.sh /usr/local/bin/flux3-video-bridge-entrypoint
 

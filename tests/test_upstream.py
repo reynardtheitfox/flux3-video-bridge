@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import sys
 import types
+from pathlib import Path
 
-import httpx
+import anyio
 import pytest
 
 from app.upstream import (
-    NousFlux3Client,
+    NousFalVideoClient,
     UpstreamError,
     bootstrap_profile_from_shared_store,
     read_shared_access_token,
@@ -38,95 +39,94 @@ def test_reads_current_shared_access_token_without_copying_refresh_token(monkeyp
 
 
 @pytest.mark.asyncio
-async def test_uses_hermes_bfl_gateway_contract(monkeypatch, tmp_path) -> None:
+async def test_uses_hermes_managed_fal_text_to_video_contract(monkeypatch, tmp_path) -> None:
     captured: dict[str, object] = {}
-
-    async def uploader(data: bytes, mime: str) -> str:
-        assert data == b"frame"
-        assert mime == "image/png"
-        return "nous-upload:opaque"
-
-    managed = types.ModuleType("tools.managed_tool_gateway")
-    managed.managed_vendor_endpoints = lambda vendor: {
-        "base_url": "https://tool-gateway.nousresearch.com/api/bfl",
-        "upload_path": "/api/uploads/bfl",
-    }
-    managed.managed_gateway_auth_headers = lambda url, token_reader=None: {
-        "Authorization": "Bearer refreshed"
-    }
-    managed.build_managed_media_uploader = lambda base, path, token_reader=None: uploader
-    tools = types.ModuleType("tools")
-    tools.__path__ = []
-    monkeypatch.setitem(sys.modules, "tools", tools)
-    monkeypatch.setitem(sys.modules, "tools.managed_tool_gateway", managed)
     monkeypatch.setattr("app.upstream.bootstrap_profile_from_shared_store", lambda: None)
-
-    class FakeClient:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *args):
-            return None
-
-        def stream(self, method: str, url: str, *, headers: dict, json: dict):
-            captured.update(method=method, url=url, headers=headers, json=json)
-            return StreamResponse(200, [b'{"id":"job-abc","status":"Pending"}'])
-
-    monkeypatch.setattr(httpx, "AsyncClient", FakeClient)
-    client = NousFlux3Client()
+    client = NousFalVideoClient()
+    monkeypatch.setattr(
+        client,
+        "_run_managed_generation",
+        lambda **kwargs: captured.update(kwargs) or "https://cdn.example/video.mp4",
+    )
+    monkeypatch.setattr(client, "download_to", _fake_download)
     request = Flux3Request(
-        prompt="Animate the opening frame",
+        prompt="A red fox turns toward the camera",
         duration=5,
         aspect_ratio="16:9",
         resolution="720p",
         generate_audio=True,
         grounding=False,
-        image_name="frame.png",
+        image_name=None,
     )
 
-    job_id = await client.submit(request, b"frame", "image/png")
+    destination = tmp_path / "result.mp4"
+    await client.generate_to(
+        request,
+        None,
+        None,
+        destination,
+        1024,
+        idempotency_key="bridge-job-123",
+    )
 
-    assert job_id == "job-abc"
-    assert captured["url"] == "https://tool-gateway.nousresearch.com/api/bfl/generations"
-    assert captured["json"] == {
-        "mode": "image_to_video",
-        "prompt": "Animate the opening frame",
-        "duration": 5,
-        "aspect_ratio": "16:9",
-        "resolution": "720p",
-        "generate_audio": True,
-        "grounding": False,
-        "input_image": "nous-upload:opaque",
+    assert captured == {
+        "endpoint": "fal-ai/pixverse/v6/text-to-video",
+        "payload": {
+            "prompt": "A red fox turns toward the camera",
+            "resolution": "720p",
+            "duration": "5",
+            "generate_audio_switch": True,
+        },
+        "idempotency_key": "bridge-job-123",
     }
-    assert captured["headers"]["Authorization"] == "Bearer refreshed"
+    assert destination.read_bytes() == b"downloaded"
 
 
 @pytest.mark.asyncio
-async def test_gateway_json_is_bounded_and_errors_are_sanitized(monkeypatch) -> None:
-    client = object.__new__(NousFlux3Client)
-    client.base_url = "https://tool-gateway.nousresearch.com/api/bfl"
-    monkeypatch.setattr(client, "_headers", lambda: {"Authorization": "Bearer safe"})
-
+async def test_image_to_video_uses_in_memory_data_uri(monkeypatch, tmp_path) -> None:
+    captured: dict[str, object] = {}
+    monkeypatch.setattr("app.upstream.bootstrap_profile_from_shared_store", lambda: None)
+    client = NousFalVideoClient()
     monkeypatch.setattr(
-        httpx,
-        "AsyncClient",
-        lambda *args, **kwargs: StreamClient(StreamResponse(200, [b"x" * 1_048_577])),
+        client,
+        "_run_managed_generation",
+        lambda **kwargs: captured.update(kwargs) or "https://cdn.example/video.mp4",
     )
-    with pytest.raises(UpstreamError, match="size limit"):
-        await client._gateway_json("GET", "/generations/job", timeout_seconds=10, operation="while polling")
+    monkeypatch.setattr(client, "download_to", _fake_download)
+    request = Flux3Request(
+        prompt="Keep the arctic fox's markings and clothing consistent",
+        duration=5,
+        aspect_ratio="9:16",
+        resolution="720p",
+        generate_audio=False,
+        grounding=False,
+        image_name="opening.png",
+    )
 
-    signed = b"https://cdn.example/video.mp4?token=do-not-leak"
-    monkeypatch.setattr(
-        httpx,
-        "AsyncClient",
-        lambda *args, **kwargs: StreamClient(StreamResponse(500, [signed])),
+    await client.generate_to(
+        request,
+        b"frame",
+        "image/png",
+        tmp_path / "result.mp4",
+        1024,
+        idempotency_key="bridge-job-image",
     )
-    with pytest.raises(UpstreamError) as caught:
-        await client._gateway_json("GET", "/generations/job", timeout_seconds=10, operation="while polling")
-    assert "do-not-leak" not in str(caught.value)
+
+    assert captured["endpoint"] == "fal-ai/pixverse/v6/image-to-video"
+    assert captured["payload"] == {
+        "prompt": "Keep the arctic fox's markings and clothing consistent",
+        "image_url": "data:image/png;base64,ZnJhbWU=",
+        "resolution": "720p",
+        "duration": "5",
+        "generate_audio_switch": False,
+    }
+    assert captured["idempotency_key"] == "bridge-job-image"
+
+
+async def _fake_download(url: str, destination: Path, max_bytes: int) -> None:
+    assert url == "https://cdn.example/video.mp4"
+    assert max_bytes == 1024
+    await anyio.Path(destination).write_bytes(b"downloaded")
 
 
 class StreamResponse:
@@ -163,7 +163,7 @@ class StreamClient:
 
     def stream(self, method: str, url: str, **kwargs) -> StreamResponse:
         del kwargs
-        assert method in {"GET", "POST"}
+        assert method == "GET"
         assert url.startswith("https://")
         return self.response
 
@@ -177,7 +177,9 @@ def install_safe_client(monkeypatch, response: StreamResponse, *, safe: bool = T
 
     safety.async_is_safe_url = async_is_safe_url
     safety.redirect_target_from_response = lambda item: item.redirect_url
-    safety.create_ssrf_safe_async_client = lambda **kwargs: StreamClient(response, kwargs.get("event_hooks"))
+    safety.create_ssrf_safe_async_client = lambda **kwargs: StreamClient(
+        response, kwargs.get("event_hooks")
+    )
     tools = types.ModuleType("tools")
     tools.__path__ = []
     monkeypatch.setitem(sys.modules, "tools", tools)
@@ -187,7 +189,7 @@ def install_safe_client(monkeypatch, response: StreamResponse, *, safe: bool = T
 @pytest.mark.asyncio
 async def test_download_error_does_not_leak_signed_url(monkeypatch, tmp_path) -> None:
     install_safe_client(monkeypatch, StreamResponse(403, []))
-    client = object.__new__(NousFlux3Client)
+    client = object.__new__(NousFalVideoClient)
     signed_url = "https://cdn.example/video.mp4?secret=signed-value"
 
     with pytest.raises(UpstreamError, match="HTTP 403") as caught:
@@ -200,7 +202,7 @@ async def test_download_error_does_not_leak_signed_url(monkeypatch, tmp_path) ->
 @pytest.mark.asyncio
 async def test_download_stops_when_stream_exceeds_limit(monkeypatch, tmp_path) -> None:
     install_safe_client(monkeypatch, StreamResponse(200, [b"a" * 8, b"b" * 8]))
-    client = object.__new__(NousFlux3Client)
+    client = object.__new__(NousFalVideoClient)
     destination = tmp_path / "oversized.tmp"
 
     with pytest.raises(UpstreamError, match="size limit"):
@@ -215,7 +217,7 @@ async def test_download_blocks_unsafe_redirect(monkeypatch, tmp_path) -> None:
         StreamResponse(302, [], redirect_url="http://169.254.169.254/latest/meta-data"),
         safe=False,
     )
-    client = object.__new__(NousFlux3Client)
+    client = object.__new__(NousFalVideoClient)
     destination = tmp_path / "redirect.tmp"
 
     with pytest.raises(UpstreamError, match="redirect was blocked"):

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import base64
 import fcntl
 import json
 import logging
 import os
 import sys
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -14,7 +16,9 @@ import httpx
 from app.workflow import Flux3Request
 
 logger = logging.getLogger("flux3-video-bridge.upstream")
-MAX_GATEWAY_JSON_BYTES = 1_048_576
+PIXVERSE_MODEL = "pixverse-v6"
+PIXVERSE_TEXT_ENDPOINT = "fal-ai/pixverse/v6/text-to-video"
+PIXVERSE_IMAGE_ENDPOINT = "fal-ai/pixverse/v6/image-to-video"
 
 
 class UpstreamError(RuntimeError):
@@ -54,128 +58,118 @@ def bootstrap_profile_from_shared_store() -> None:
     read_shared_access_token()
 
 
-class NousFlux3Client:
+class NousFalVideoClient:
+    """Deterministic adapter for Hermes' Nous-managed FAL video backend."""
+
     def __init__(self) -> None:
         if "/opt/hermes" not in sys.path:
             sys.path.insert(0, "/opt/hermes")
         bootstrap_profile_from_shared_store()
-        from tools.managed_tool_gateway import managed_vendor_endpoints
 
-        endpoints = managed_vendor_endpoints("bfl")
-        if not endpoints:
-            raise RuntimeError("Nous BFL gateway endpoint is unavailable")
-        self.base_url = str(endpoints["base_url"]).rstrip("/")
-        self.upload_path = str(endpoints["upload_path"])
+    @staticmethod
+    def _data_uri(image: bytes, image_mime: str) -> str:
+        if image_mime not in {"image/png", "image/jpeg", "image/webp"}:
+            raise UpstreamError("Unsupported opening-frame media type")
+        return f"data:{image_mime};base64,{base64.b64encode(image).decode('ascii')}"
 
-    def _headers(self) -> dict[str, str]:
-        from tools.managed_tool_gateway import managed_gateway_auth_headers
+    @staticmethod
+    def _build_request(
+        request: Flux3Request,
+        image: bytes | None,
+        image_mime: str | None,
+    ) -> tuple[str, dict[str, Any]]:
+        if (image is None) != (image_mime is None):
+            raise UpstreamError("Opening-frame bytes and media type must be supplied together")
 
-        headers = managed_gateway_auth_headers(self.base_url, token_reader=read_shared_access_token)
-        if not headers:
-            raise UpstreamError("No refreshable Nous credential is available")
-        return {**headers, "Accept": "application/json"}
+        image_url = None
+        endpoint = PIXVERSE_TEXT_ENDPOINT
+        if image is not None and image_mime is not None:
+            image_url = NousFalVideoClient._data_uri(image, image_mime)
+            endpoint = PIXVERSE_IMAGE_ENDPOINT
 
-    async def _gateway_json(
-        self,
-        method: str,
-        path: str,
+        try:
+            from plugins.video_gen.fal import FAL_FAMILIES, _build_payload
+
+            family = FAL_FAMILIES[PIXVERSE_MODEL]
+            payload = _build_payload(
+                family,
+                prompt=request.prompt,
+                image_url=image_url,
+                duration=request.duration,
+                aspect_ratio=request.aspect_ratio,
+                resolution=request.resolution,
+                negative_prompt=None,
+                audio=request.generate_audio,
+                seed=None,
+            )
+            if "generate_audio" in payload:
+                payload["generate_audio_switch"] = payload.pop("generate_audio")
+        except UpstreamError:
+            raise
+        except Exception:
+            raise UpstreamError("Hermes PixVerse provider contract is unavailable") from None
+        return endpoint, payload
+
+    @staticmethod
+    def _run_managed_generation(
         *,
-        timeout_seconds: float,
-        operation: str,
-        body: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
+        endpoint: str,
+        payload: dict[str, Any],
+        idempotency_key: str,
+    ) -> str:
         try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(timeout_seconds)) as client:
-                async with client.stream(
-                    method,
-                    f"{self.base_url}{path}",
-                    headers=self._headers(),
-                    json=body,
-                ) as response:
-                    if response.status_code >= 400:
-                        raise UpstreamError(
-                            f"FLUX 3 gateway returned HTTP {response.status_code} {operation}"
-                        )
-                    declared = response.headers.get("content-length")
-                    if declared and int(declared) > MAX_GATEWAY_JSON_BYTES:
-                        raise UpstreamError("FLUX 3 gateway response exceeded the size limit")
-                    data = bytearray()
-                    async for chunk in response.aiter_bytes():
-                        data.extend(chunk)
-                        if len(data) > MAX_GATEWAY_JSON_BYTES:
-                            raise UpstreamError("FLUX 3 gateway response exceeded the size limit")
-            payload = json.loads(data)
-            if not isinstance(payload, dict):
-                raise UpstreamError("FLUX 3 gateway returned a non-object response")
-            return payload
+            from tools.fal_common import _ManagedFalSyncClient, import_fal_client
+            from tools.managed_tool_gateway import build_vendor_gateway_url
+
+            gateway_origin = build_vendor_gateway_url("fal-queue")
+            client = _ManagedFalSyncClient(
+                import_fal_client(),
+                key=read_shared_access_token(),
+                queue_run_origin=gateway_origin,
+            )
+            handle = client.submit(
+                endpoint,
+                arguments=payload,
+                headers={"x-idempotency-key": idempotency_key},
+            )
+            result = handle.get()
+            video = result.get("video") if isinstance(result, dict) else None
+            video_url = video.get("url") if isinstance(video, dict) else None
+            if not isinstance(video_url, str) or not video_url.startswith("https://"):
+                raise UpstreamError("Nous-managed FAL returned no safe video URL")
+            return video_url
         except UpstreamError:
             raise
         except Exception as exc:
-            logger.debug("FLUX 3 gateway request failed: %s", type(exc).__name__)
-            raise UpstreamError(f"FLUX 3 gateway request failed {operation}") from None
+            logger.debug("Managed FAL generation failed: %s", type(exc).__name__)
+            raise UpstreamError("Nous-managed FAL video generation failed") from None
 
-    async def submit(self, request: Flux3Request, image: bytes | None, image_mime: str | None) -> str:
+    async def generate_to(
+        self,
+        request: Flux3Request,
+        image: bytes | None,
+        image_mime: str | None,
+        destination: Path,
+        max_bytes: int,
+        *,
+        idempotency_key: str,
+    ) -> None:
+        endpoint, payload = self._build_request(request, image, image_mime)
         try:
-            input_ref: str | None = None
-            if image is not None:
-                from tools.managed_tool_gateway import build_managed_media_uploader
-
-                uploader = build_managed_media_uploader(
-                    self.base_url,
-                    self.upload_path,
-                    token_reader=read_shared_access_token,
+            video_url = await anyio.to_thread.run_sync(
+                partial(
+                    self._run_managed_generation,
+                    endpoint=endpoint,
+                    payload=payload,
+                    idempotency_key=idempotency_key,
                 )
-                if uploader is None:
-                    raise UpstreamError("Managed media uploader is unavailable")
-                input_ref = await uploader(image, image_mime or "application/octet-stream")
-
-            mode = "image_to_video" if input_ref else "text_to_video"
-            body: dict[str, Any] = {
-                "mode": mode,
-                "prompt": request.prompt,
-                "duration": request.duration,
-                "aspect_ratio": request.aspect_ratio,
-                "resolution": request.resolution,
-                "generate_audio": request.generate_audio,
-                "grounding": request.grounding,
-            }
-            if input_ref:
-                body["input_image"] = input_ref
-            payload = await self._gateway_json(
-                "POST",
-                "/generations",
-                timeout_seconds=90.0,
-                operation="during submission",
-                body=body,
             )
+            await self.download_to(video_url, destination, max_bytes)
         except UpstreamError:
             raise
         except Exception as exc:
-            logger.debug("FLUX 3 submission failed: %s", type(exc).__name__)
-            raise UpstreamError("FLUX 3 submission failed") from None
-        job_id = payload.get("id") or payload.get("job_id")
-        if not isinstance(job_id, str) or not job_id:
-            raise UpstreamError("FLUX 3 gateway returned no job id")
-        return job_id
-
-    async def poll(self, upstream_id: str) -> dict[str, Any]:
-        try:
-            payload = await self._gateway_json(
-                "GET",
-                f"/generations/{upstream_id}",
-                timeout_seconds=330.0,
-                operation="while polling",
-            )
-        except UpstreamError:
-            raise
-        except Exception as exc:
-            logger.debug("FLUX 3 polling failed: %s", type(exc).__name__)
-            raise UpstreamError("FLUX 3 polling failed") from None
-        status = str(payload.get("status", "Unknown"))
-        result = payload.get("result") if isinstance(payload.get("result"), dict) else {}
-        video_url = result.get("sample") or result.get("video_url") or payload.get("sample")
-        safe_error = f"FLUX 3 generation {status}" if payload.get("error") else None
-        return {"status": status, "video_url": video_url, "error": safe_error}
+            logger.debug("Managed FAL bridge operation failed: %s", type(exc).__name__)
+            raise UpstreamError("Nous-managed FAL bridge operation failed") from None
 
     async def download_to(self, url: str, destination: Path, max_bytes: int) -> None:
         if not isinstance(url, str) or not url.startswith("https://"):

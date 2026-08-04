@@ -75,7 +75,7 @@ class JobStore:
         assignments = ",".join(f"{key}=?" for key in fields)
         with self._lock, self._connect() as conn:
             conn.execute(
-                f"UPDATE jobs SET {assignments} WHERE id=?",  # noqa: S608 - keys are allowlisted
+                f"UPDATE jobs SET {assignments} WHERE id=?",  # noqa: S608  # nosec B608
                 (*fields.values(), job_id),
             )
 

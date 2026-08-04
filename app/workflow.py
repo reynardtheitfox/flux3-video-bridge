@@ -28,22 +28,23 @@ def parse_flux3_workflow(workflow: object) -> Flux3Request:
         raise WorkflowError("Workflow must be a JSON object")
 
     node: dict[str, Any] | None = None
+    accepted_node_types = {"HermesVideoGenerate", "HermesFlux3Video"}
     for candidate in workflow.values():
-        if isinstance(candidate, dict) and candidate.get("class_type") == "HermesFlux3Video":
+        if isinstance(candidate, dict) and candidate.get("class_type") in accepted_node_types:
             node = candidate
             break
     if node is None:
-        raise WorkflowError("Workflow must contain a HermesFlux3Video node")
+        raise WorkflowError("Workflow must contain a HermesVideoGenerate node")
 
     inputs = node.get("inputs")
     if not isinstance(inputs, dict):
-        raise WorkflowError("HermesFlux3Video inputs must be an object")
+        raise WorkflowError("HermesVideoGenerate inputs must be an object")
 
     prompt = inputs.get("prompt")
     if not isinstance(prompt, str) or not prompt.strip():
         raise WorkflowError("prompt must be a non-empty string")
-    if len(prompt) > 20_000:
-        raise WorkflowError("prompt must not exceed 20000 characters")
+    if len(prompt.encode("utf-8")) > 2_048:
+        raise WorkflowError("prompt must not exceed 2048 UTF-8 bytes")
 
     duration_raw = inputs.get("duration_seconds", inputs.get("duration", 10))
     if isinstance(duration_raw, str) and duration_raw.strip().isdigit():
@@ -53,10 +54,10 @@ def parse_flux3_workflow(workflow: object) -> Flux3Request:
         or not isinstance(duration_raw, (int, float))
         or (isinstance(duration_raw, float) and not duration_raw.is_integer())
     ):
-        raise WorkflowError("duration_seconds must be a number between 5 and 20")
+        raise WorkflowError("duration_seconds must be a number between 5 and 15")
     duration = int(duration_raw)
-    if duration < 5 or duration > 20:
-        raise WorkflowError("duration_seconds must be between 5 and 20")
+    if duration < 5 or duration > 15:
+        raise WorkflowError("duration_seconds must be between 5 and 15")
 
     aspect_ratio = inputs.get("aspect_ratio", "16:9")
     if aspect_ratio not in {"16:9", "9:16"}:
