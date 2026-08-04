@@ -158,6 +158,10 @@ async def test_marinara_comfyui_discovery_is_narrow(client) -> None:
         assert response.json()[node_name]["input"]["required"][input_name][0] == choices
 
     assert (await session.get("/fox-secret/object_info/ArbitraryNode")).status_code == 404
+    assert (await session.get("/system_stats")).status_code == 404
+    assert (await session.get("/object_info/CheckpointLoaderSimple")).status_code == 404
+    assert (await session.get("/object_info/UNETLoader")).status_code == 404
+    assert (await session.get("/object_info/LoraLoader")).status_code == 404
 
 
 @pytest.mark.asyncio
