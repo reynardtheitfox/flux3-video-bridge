@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import sys
+import uuid
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
@@ -22,7 +23,9 @@ PIXVERSE_IMAGE_ENDPOINT = "fal-ai/pixverse/v6/image-to-video"
 
 
 class UpstreamError(RuntimeError):
-    pass
+    def __init__(self, message: str, *, code: str = "UPSTREAM_ERROR") -> None:
+        super().__init__(message)
+        self.code = code
 
 
 def read_shared_access_token() -> str:
@@ -124,7 +127,15 @@ class NousFalVideoClient:
         idempotency_key: str,
     ) -> str:
         try:
-            from tools.fal_common import _ManagedFalSyncClient, import_fal_client
+            canonical_idempotency_key = str(uuid.UUID(idempotency_key))
+        except (AttributeError, ValueError):
+            raise UpstreamError("Invalid managed FAL idempotency key") from None
+        try:
+            from tools.fal_common import (
+                _extract_http_status,
+                _ManagedFalSyncClient,
+                import_fal_client,
+            )
             from tools.managed_tool_gateway import build_vendor_gateway_url
 
             gateway_origin = build_vendor_gateway_url("fal-queue")
@@ -133,12 +144,36 @@ class NousFalVideoClient:
                 key=read_shared_access_token(),
                 queue_run_origin=gateway_origin,
             )
-            handle = client.submit(
-                endpoint,
-                arguments=payload,
-                headers={"x-idempotency-key": idempotency_key},
-            )
-            result = handle.get()
+            try:
+                handle = client.submit(
+                    endpoint,
+                    arguments=payload,
+                    headers={"x-idempotency-key": canonical_idempotency_key},
+                )
+            except Exception as exc:
+                status = _extract_http_status(exc)
+                if status is not None:
+                    raise UpstreamError(
+                        f"Nous-managed FAL submission failed (HTTP {status})",
+                        code=f"MANAGED_FAL_SUBMIT_HTTP_{status}",
+                    ) from None
+                raise UpstreamError(
+                    "Nous-managed FAL submission failed",
+                    code="MANAGED_FAL_SUBMIT_ERROR",
+                ) from None
+            try:
+                result = handle.get()
+            except Exception as exc:
+                status = _extract_http_status(exc)
+                if status is not None:
+                    raise UpstreamError(
+                        f"Nous-managed FAL result failed (HTTP {status})",
+                        code=f"MANAGED_FAL_RESULT_HTTP_{status}",
+                    ) from None
+                raise UpstreamError(
+                    "Nous-managed FAL result failed",
+                    code="MANAGED_FAL_RESULT_ERROR",
+                ) from None
             video = result.get("video") if isinstance(result, dict) else None
             video_url = video.get("url") if isinstance(video, dict) else None
             if not isinstance(video_url, str) or not video_url.startswith("https://"):

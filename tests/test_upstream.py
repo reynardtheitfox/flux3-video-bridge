@@ -67,6 +67,132 @@ def test_rejects_expired_shared_access_token(monkeypatch, tmp_path) -> None:
         read_shared_access_token()
 
 
+def test_managed_submission_uses_fal_queue_and_canonical_uuid_header(monkeypatch) -> None:
+    captured: dict[str, object] = {}
+
+    class FakeHandle:
+        def get(self) -> dict[str, object]:
+            return {"video": {"url": "https://cdn.example/video.mp4"}}
+
+    class FakeManagedClient:
+        def __init__(self, fal_client, *, key: str, queue_run_origin: str) -> None:
+            captured.update(fal_client=fal_client, key=key, queue_run_origin=queue_run_origin)
+
+        def submit(self, endpoint: str, *, arguments, headers):
+            captured.update(endpoint=endpoint, arguments=arguments, headers=headers)
+            return FakeHandle()
+
+    fal_common = types.ModuleType("tools.fal_common")
+    fal_common._ManagedFalSyncClient = FakeManagedClient
+    fal_common.import_fal_client = lambda: "fal-client"
+    fal_common._extract_http_status = lambda exc: getattr(exc, "status_code", None)
+    gateway = types.ModuleType("tools.managed_tool_gateway")
+
+    def build_vendor_gateway_url(vendor: str) -> str:
+        captured["vendor"] = vendor
+        return "https://gateway.example"
+
+    gateway.build_vendor_gateway_url = build_vendor_gateway_url
+    tools = types.ModuleType("tools")
+    tools.__path__ = []
+    monkeypatch.setitem(sys.modules, "tools", tools)
+    monkeypatch.setitem(sys.modules, "tools.fal_common", fal_common)
+    monkeypatch.setitem(sys.modules, "tools.managed_tool_gateway", gateway)
+    monkeypatch.setattr("app.upstream.read_shared_access_token", lambda: "access-token")
+
+    result = NousFalVideoClient._run_managed_generation(
+        endpoint="fal-ai/pixverse/v6/text-to-video",
+        payload={"prompt": "A red fox"},
+        idempotency_key="665edc17b97542caadbca244a13a7135",
+    )
+
+    assert result == "https://cdn.example/video.mp4"
+    assert captured["vendor"] == "fal-queue"
+    assert captured["headers"] == {
+        "x-idempotency-key": "665edc17-b975-42ca-adbc-a244a13a7135"
+    }
+
+
+def test_managed_submission_error_keeps_safe_stage_and_status(monkeypatch) -> None:
+    upstream_body = "signed-provider-body-must-not-leak"
+
+    class SubmitFailure(RuntimeError):
+        status_code = 400
+
+    class FakeManagedClient:
+        def __init__(self, fal_client, *, key: str, queue_run_origin: str) -> None:
+            del fal_client, key, queue_run_origin
+
+        def submit(self, endpoint: str, *, arguments, headers):
+            del endpoint, arguments, headers
+            raise SubmitFailure(upstream_body)
+
+    fal_common = types.ModuleType("tools.fal_common")
+    fal_common._ManagedFalSyncClient = FakeManagedClient
+    fal_common.import_fal_client = lambda: "fal-client"
+    fal_common._extract_http_status = lambda exc: getattr(exc, "status_code", None)
+    gateway = types.ModuleType("tools.managed_tool_gateway")
+    gateway.build_vendor_gateway_url = lambda vendor: "https://gateway.example"
+    tools = types.ModuleType("tools")
+    tools.__path__ = []
+    monkeypatch.setitem(sys.modules, "tools", tools)
+    monkeypatch.setitem(sys.modules, "tools.fal_common", fal_common)
+    monkeypatch.setitem(sys.modules, "tools.managed_tool_gateway", gateway)
+    monkeypatch.setattr("app.upstream.read_shared_access_token", lambda: "access-token")
+
+    with pytest.raises(UpstreamError, match="submission failed.*HTTP 400") as caught:
+        NousFalVideoClient._run_managed_generation(
+            endpoint="fal-ai/pixverse/v6/text-to-video",
+            payload={"prompt": "A red fox"},
+            idempotency_key="665edc17b97542caadbca244a13a7135",
+        )
+
+    assert caught.value.code == "MANAGED_FAL_SUBMIT_HTTP_400"
+    assert upstream_body not in str(caught.value)
+
+
+def test_managed_result_error_keeps_safe_stage_and_status(monkeypatch) -> None:
+    upstream_body = "provider-result-body-must-not-leak"
+
+    class ResultFailure(RuntimeError):
+        status_code = 502
+
+    class FakeHandle:
+        def get(self):
+            raise ResultFailure(upstream_body)
+
+    class FakeManagedClient:
+        def __init__(self, fal_client, *, key: str, queue_run_origin: str) -> None:
+            del fal_client, key, queue_run_origin
+
+        def submit(self, endpoint: str, *, arguments, headers):
+            del endpoint, arguments, headers
+            return FakeHandle()
+
+    fal_common = types.ModuleType("tools.fal_common")
+    fal_common._ManagedFalSyncClient = FakeManagedClient
+    fal_common.import_fal_client = lambda: "fal-client"
+    fal_common._extract_http_status = lambda exc: getattr(exc, "status_code", None)
+    gateway = types.ModuleType("tools.managed_tool_gateway")
+    gateway.build_vendor_gateway_url = lambda vendor: "https://gateway.example"
+    tools = types.ModuleType("tools")
+    tools.__path__ = []
+    monkeypatch.setitem(sys.modules, "tools", tools)
+    monkeypatch.setitem(sys.modules, "tools.fal_common", fal_common)
+    monkeypatch.setitem(sys.modules, "tools.managed_tool_gateway", gateway)
+    monkeypatch.setattr("app.upstream.read_shared_access_token", lambda: "access-token")
+
+    with pytest.raises(UpstreamError, match="result failed.*HTTP 502") as caught:
+        NousFalVideoClient._run_managed_generation(
+            endpoint="fal-ai/pixverse/v6/text-to-video",
+            payload={"prompt": "A red fox"},
+            idempotency_key="665edc17b97542caadbca244a13a7135",
+        )
+
+    assert caught.value.code == "MANAGED_FAL_RESULT_HTTP_502"
+    assert upstream_body not in str(caught.value)
+
+
 @pytest.mark.asyncio
 async def test_uses_hermes_managed_fal_text_to_video_contract(monkeypatch, tmp_path) -> None:
     captured: dict[str, object] = {}
