@@ -1,0 +1,32 @@
+services:
+  flux3-video-bridge:
+    image: ghcr.io/reynardtheitfox/flux3-video-bridge:0.1.0
+    container_name: flux3-video-bridge
+    restart: unless-stopped
+    environment:
+      BRIDGE_URL_PREFIX: ${BRIDGE_URL_PREFIX:?set BRIDGE_URL_PREFIX}
+      BRIDGE_API_KEY: ${BRIDGE_API_KEY:?set BRIDGE_API_KEY}
+      BRIDGE_MAX_QUEUED_JOBS: "5"
+      BRIDGE_POLL_INTERVAL_SECONDS: "5"
+      BRIDGE_RETENTION_HOURS: "48"
+      BRIDGE_DATA_DIR: /config/bridge
+      HERMES_HOME: /config/hermes
+      HERMES_SHARED_AUTH_DIR: /nous-shared
+    volumes:
+      - /mnt/cache/appdata/flux3-video-bridge:/config
+      - /mnt/cache/appdata/hermes-agent/shared/nous-oauth:/nous-shared:ro
+    networks:
+      br0:
+        ipv4_address: 192.168.8.82
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    cpus: 1.0
+    labels:
+      net.unraid.docker.managed: composeman
+      net.unraid.docker.webui: http://192.168.8.82:8650/healthz
+      net.unraid.docker.icon: https://raw.githubusercontent.com/NousResearch/hermes-agent/main/docs/assets/logo.png
+
+networks:
+  br0:
+    external: true

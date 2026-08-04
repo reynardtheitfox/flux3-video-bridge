@@ -1,0 +1,32 @@
+[project]
+name = "flux3-video-bridge"
+version = "0.1.0"
+description = "Authenticated ComfyUI/OpenRouter compatibility bridge for Nous FLUX 3 video generation"
+requires-python = ">=3.12"
+dependencies = [
+  "anyio==4.12.1",
+  "fastapi==0.133.1",
+  "httpx==0.28.1",
+  "python-multipart==0.0.32",
+  "uvicorn==0.41.0",
+]
+
+[dependency-groups]
+dev = [
+  "pytest==8.4.1",
+  "pytest-asyncio==1.1.0",
+  "ruff==0.15.10",
+]
+
+[tool.pytest.ini_options]
+addopts = "-q"
+testpaths = ["tests"]
+pythonpath = ["."]
+asyncio_mode = "auto"
+
+[tool.ruff]
+line-length = 110
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "S", "ASYNC"]
+ignore = ["S101"]

@@ -1,0 +1,86 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+
+class WorkflowError(ValueError):
+    """The submitted workflow is not a valid bridge workflow."""
+
+
+@dataclass(frozen=True)
+class Flux3Request:
+    prompt: str
+    duration: int
+    aspect_ratio: str
+    resolution: str
+    generate_audio: bool
+    grounding: bool
+    image_name: str | None
+
+    @property
+    def mode(self) -> str:
+        return "image_to_video" if self.image_name else "text_to_video"
+
+
+def parse_flux3_workflow(workflow: object) -> Flux3Request:
+    if not isinstance(workflow, dict):
+        raise WorkflowError("Workflow must be a JSON object")
+
+    node: dict[str, Any] | None = None
+    for candidate in workflow.values():
+        if isinstance(candidate, dict) and candidate.get("class_type") == "HermesFlux3Video":
+            node = candidate
+            break
+    if node is None:
+        raise WorkflowError("Workflow must contain a HermesFlux3Video node")
+
+    inputs = node.get("inputs")
+    if not isinstance(inputs, dict):
+        raise WorkflowError("HermesFlux3Video inputs must be an object")
+
+    prompt = inputs.get("prompt")
+    if not isinstance(prompt, str) or not prompt.strip():
+        raise WorkflowError("prompt must be a non-empty string")
+    if len(prompt) > 20_000:
+        raise WorkflowError("prompt must not exceed 20000 characters")
+
+    duration_raw = inputs.get("duration_seconds", inputs.get("duration", 10))
+    if isinstance(duration_raw, str) and duration_raw.strip().isdigit():
+        duration_raw = int(duration_raw.strip())
+    if (
+        isinstance(duration_raw, bool)
+        or not isinstance(duration_raw, (int, float))
+        or (isinstance(duration_raw, float) and not duration_raw.is_integer())
+    ):
+        raise WorkflowError("duration_seconds must be a number between 5 and 20")
+    duration = int(duration_raw)
+    if duration < 5 or duration > 20:
+        raise WorkflowError("duration_seconds must be between 5 and 20")
+
+    aspect_ratio = inputs.get("aspect_ratio", "16:9")
+    if aspect_ratio not in {"16:9", "9:16"}:
+        raise WorkflowError("aspect_ratio must be 16:9 or 9:16")
+
+    resolution = inputs.get("resolution", "720p")
+    if resolution != "720p":
+        raise WorkflowError("resolution must be 720p")
+
+    image_name = inputs.get("image") or inputs.get("input_image")
+    if image_name is not None and (not isinstance(image_name, str) or not image_name.strip()):
+        raise WorkflowError("image must be a non-empty uploaded filename")
+
+    generate_audio = inputs.get("generate_audio", True)
+    grounding = inputs.get("grounding", True)
+    if not isinstance(generate_audio, bool) or not isinstance(grounding, bool):
+        raise WorkflowError("generate_audio and grounding must be booleans")
+
+    return Flux3Request(
+        prompt=prompt.strip(),
+        duration=duration,
+        aspect_ratio=aspect_ratio,
+        resolution=resolution,
+        generate_audio=generate_audio,
+        grounding=grounding,
+        image_name=image_name.strip() if isinstance(image_name, str) else None,
+    )

@@ -1,0 +1,66 @@
+name: CI and container
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - run: uv sync --dev --frozen
+      - run: uv run pytest
+      - run: uv run ruff check app tests
+
+  image:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build pull-request image
+        if: github.event_name == 'pull_request'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: flux3-video-bridge:ci
+      - name: Verify pinned runtime contract
+        if: github.event_name == 'pull_request'
+        run: |
+          docker run --rm --entrypoint /opt/hermes/.venv/bin/python flux3-video-bridge:ci -c \
+            "from importlib.metadata import version; expected={'anyio':'4.12.1','fastapi':'0.133.1','httpx':'0.28.1','python-multipart':'0.0.32','uvicorn':'0.41.0'}; assert all(version(k)==v for k,v in expected.items()); from tools.managed_tool_gateway import managed_vendor_endpoints; from tools.url_safety import create_ssrf_safe_async_client"
+      - uses: docker/login-action@v3
+        if: github.event_name != 'pull_request'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/metadata-action@v5
+        if: github.event_name != 'pull_request'
+        id: meta
+        with:
+          images: ghcr.io/reynardtheitfox/flux3-video-bridge
+          tags: |
+            type=raw,value=0.1.0
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=sha,prefix=sha-
+            type=ref,event=tag
+      - uses: docker/build-push-action@v6
+        if: github.event_name != 'pull_request'
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: true

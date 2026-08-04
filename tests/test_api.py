@@ -1,0 +1,269 @@
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+
+import anyio
+import httpx
+import pytest
+
+from app.config import Settings
+from app.main import create_app
+from app.store import JobStore
+
+MP4 = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 128
+PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
+
+
+def test_settings_reject_non_positive_lifecycle_controls(tmp_path) -> None:
+    with pytest.raises(ValueError, match="poll_interval_seconds"):
+        Settings(tmp_path, "p" * 24, "k" * 24, poll_interval_seconds=0)
+    with pytest.raises(ValueError, match="max_queued_jobs"):
+        Settings(tmp_path, "p" * 24, "k" * 24, max_queued_jobs=0)
+
+
+class FakeUpstream:
+    def __init__(self) -> None:
+        self.submitted: list[tuple[object, bytes | None, str | None]] = []
+        self.poll_count = 0
+
+    async def submit(self, request: object, image: bytes | None, image_mime: str | None) -> str:
+        self.submitted.append((request, image, image_mime))
+        return "upstream-123"
+
+    async def poll(self, upstream_id: str) -> dict:
+        assert upstream_id == "upstream-123"
+        self.poll_count += 1
+        if self.poll_count == 1:
+            return {"status": "Generating"}
+        return {"status": "Ready", "video_url": "https://cdn.example/video.mp4"}
+
+    async def download_to(self, url: str, destination: Path, max_bytes: int) -> None:
+        assert url == "https://cdn.example/video.mp4"
+        assert max_bytes >= len(MP4)
+        await anyio.Path(destination).write_bytes(MP4)
+
+
+class ChunkedBody(httpx.AsyncByteStream):
+    def __init__(self, chunks: list[bytes]) -> None:
+        self.chunks = chunks
+
+    async def __aiter__(self):
+        for chunk in self.chunks:
+            yield chunk
+
+
+@pytest.fixture
+async def client(tmp_path: Path):
+    settings = Settings(
+        data_dir=tmp_path,
+        url_prefix="fox-secret",
+        api_key="test-local-key",
+        poll_interval_seconds=0.01,
+        retention_hours=48,
+        max_queued_jobs=3,
+    )
+    upstream = FakeUpstream()
+    app = create_app(settings=settings, upstream=upstream)
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://bridge"
+        ) as session:
+            yield session, upstream, settings
+
+
+@pytest.mark.asyncio
+async def test_comfyui_image_to_video_lifecycle(client) -> None:
+    session, upstream, _settings = client
+
+    uploaded = await session.post(
+        "/fox-secret/upload/image",
+        files={"image": ("opening.png", PNG, "image/png")},
+        data={"overwrite": "true"},
+    )
+    assert uploaded.status_code == 200
+    uploaded_name = uploaded.json()["name"]
+
+    queued = await session.post(
+        "/fox-secret/prompt",
+        json={
+            "prompt": {
+                "1": {
+                    "class_type": "HermesFlux3Video",
+                    "inputs": {
+                        "prompt": "The fox slowly looks toward the camera; no music",
+                        "duration_seconds": 5,
+                        "aspect_ratio": "16:9",
+                        "resolution": "720p",
+                        "generate_audio": True,
+                        "grounding": False,
+                        "image": uploaded_name,
+                    },
+                }
+            }
+        },
+    )
+    assert queued.status_code == 200
+    job_id = queued.json()["prompt_id"]
+
+    history = None
+    for _ in range(100):
+        response = await session.get(f"/fox-secret/history/{job_id}")
+        history = response.json()[job_id]
+        if history["status"]["completed"]:
+            break
+        await asyncio.sleep(0.01)
+
+    assert history is not None
+    assert history["status"]["status_str"] == "success"
+    output = history["outputs"]["flux3"]["gifs"][0]
+    video = await session.get(
+        "/fox-secret/view",
+        params={"filename": output["filename"], "subfolder": "", "type": "output"},
+    )
+    assert video.status_code == 200
+    assert video.headers["content-type"].startswith("video/mp4")
+    assert video.content == MP4
+    assert upstream.submitted[0][1] == PNG
+    assert upstream.submitted[0][2] == "image/png"
+
+
+@pytest.mark.asyncio
+async def test_secret_prefix_is_required(client) -> None:
+    session, _upstream, _settings = client
+    assert (await session.get("/history/not-a-job")).status_code == 404
+    assert (await session.get("/fox-secret/history/not-a-job")).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_openrouter_routes_require_bearer(client) -> None:
+    session, _upstream, _settings = client
+    request = {"model": "bfl/flux-3", "prompt": "A fox walks", "duration": 5}
+
+    assert (await session.post("/v1/videos", json=request)).status_code == 401
+    accepted = await session.post(
+        "/v1/videos",
+        json=request,
+        headers={"Authorization": "Bearer test-local-key"},
+    )
+    assert accepted.status_code == 200
+    assert accepted.json()["id"]
+
+
+@pytest.mark.asyncio
+async def test_json_endpoints_reject_malformed_and_oversized_bodies(client) -> None:
+    session, _upstream, _settings = client
+    malformed = await session.post(
+        "/v1/videos",
+        content=b"{not-json",
+        headers={"Authorization": "Bearer test-local-key", "Content-Type": "application/json"},
+    )
+    assert malformed.status_code == 400
+    assert malformed.json()["detail"] == "Malformed JSON"
+
+    oversized = await session.post(
+        "/fox-secret/prompt",
+        content=b"{" + b'"padding":"' + b"x" * 1_048_576 + b'"}',
+        headers={"Content-Type": "application/json"},
+    )
+    assert oversized.status_code == 413
+
+
+@pytest.mark.asyncio
+async def test_chunked_multipart_body_is_bounded(tmp_path: Path) -> None:
+    settings = Settings(
+        data_dir=tmp_path,
+        url_prefix="bounded-prefix",
+        api_key="bounded-key",
+        max_upload_bytes=128,
+    )
+    app = create_app(settings=settings, upstream=FakeUpstream())
+    boundary = "fox-boundary"
+    prefix = (
+        f"--{boundary}\r\n"
+        'Content-Disposition: form-data; name="image"; filename="large.png"\r\n'
+        "Content-Type: image/png\r\n\r\n"
+    ).encode()
+    body = ChunkedBody([prefix, b"x" * 600_000, b"x" * 600_000, f"\r\n--{boundary}--\r\n".encode()])
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://bridge"
+        ) as session:
+            response = await session.post(
+                "/bounded-prefix/upload/image",
+                content=body,
+                headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            )
+    assert response.status_code == 413
+
+
+@pytest.mark.asyncio
+async def test_submitting_status_maps_to_in_progress(tmp_path: Path) -> None:
+    settings = Settings(
+        data_dir=tmp_path,
+        url_prefix="status-prefix",
+        api_key="status-key",
+    )
+    app = create_app(settings=settings, upstream=FakeUpstream())
+    async with app.router.lifespan_context(app):
+        store = JobStore(tmp_path)
+        job_id = store.create({"prompt": "queued"})
+        store.update(job_id, status="submitting", upstream_id="upstream-123")
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://bridge"
+        ) as session:
+            response = await session.get(
+                f"/v1/videos/{job_id}", headers={"Authorization": "Bearer status-key"}
+            )
+    assert response.status_code == 200
+    assert response.json()["status"] == "in_progress"
+
+
+@pytest.mark.asyncio
+async def test_restart_does_not_resubmit_unknown_submission(tmp_path: Path) -> None:
+    settings = Settings(
+        data_dir=tmp_path,
+        url_prefix="restart-prefix",
+        api_key="restart-key",
+        poll_interval_seconds=0.001,
+        max_queued_jobs=5,
+        retention_hours=48,
+        max_upload_bytes=10 * 1024 * 1024,
+        max_video_bytes=200 * 1024 * 1024,
+    )
+    store = JobStore(tmp_path)
+    job_id = store.create(
+        {
+            "prompt": "Do not duplicate this generation",
+            "duration": 5,
+            "aspect_ratio": "16:9",
+            "resolution": "720p",
+            "generate_audio": True,
+            "grounding": True,
+            "image_name": None,
+        }
+    )
+    store.update(job_id, status="submitting")
+    upstream = FakeUpstream()
+    app = create_app(settings=settings, upstream=upstream)
+
+    async with app.router.lifespan_context(app):
+        for _ in range(20):
+            if store.get(job_id)["status"] == "failed":
+                break
+            await asyncio.sleep(0.005)
+
+    job = store.get(job_id)
+    assert job["status"] == "failed"
+    assert "duplicate billing" in job["error"]
+    assert upstream.submitted == []
+
+
+@pytest.mark.asyncio
+async def test_rejects_non_image_upload(client) -> None:
+    session, _upstream, _settings = client
+    response = await session.post(
+        "/fox-secret/upload/image",
+        files={"image": ("fake.png", b"not an image", "image/png")},
+    )
+    assert response.status_code == 400

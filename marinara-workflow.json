@@ -1,0 +1,14 @@
+{
+  "1": {
+    "class_type": "HermesFlux3Video",
+    "inputs": {
+      "prompt": "%prompt%",
+      "duration_seconds": "%duration_seconds%",
+      "aspect_ratio": "16:9",
+      "resolution": "720p",
+      "generate_audio": true,
+      "grounding": true,
+      "image": "%reference_image_name%"
+    }
+  }
+}
