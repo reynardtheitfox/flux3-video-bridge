@@ -2,6 +2,7 @@ FROM nousresearch/hermes-agent@sha256:4f7d7eda82decf9a11bf018a0924f91e2b795ff14a
 
 USER root
 WORKDIR /opt/flux3-video-bridge
+RUN usermod --uid 1000 hermes
 COPY --chown=hermes:hermes app/ ./app/
 COPY --chmod=0755 docker-entrypoint.sh /usr/local/bin/flux3-video-bridge-entrypoint
 
