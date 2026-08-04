@@ -20,8 +20,9 @@ jobs:
         with:
           enable-cache: true
       - run: uv sync --dev --frozen
-      - run: uv run pytest
-      - run: uv run ruff check app tests
+      - run: uv run --frozen pytest
+      - run: uv run --frozen ruff check app tests
+      - run: uv export --frozen --format requirements-txt | uvx pip-audit -r /dev/stdin
 
   image:
     needs: test
