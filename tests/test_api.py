@@ -10,6 +10,7 @@ import pytest
 from app.config import Settings
 from app.main import create_app
 from app.store import JobStore
+from app.upstream import UpstreamError
 
 MP4 = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 128
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
@@ -40,6 +41,15 @@ class FakeUpstream:
         assert max_bytes >= len(MP4)
         self.submitted.append((request, image, image_mime))
         await anyio.Path(destination).write_bytes(MP4)
+
+
+class FailingUpstream:
+    async def generate_to(self, *args, **kwargs) -> None:
+        del args, kwargs
+        raise UpstreamError(
+            "Nous-managed FAL submission failed (HTTP 400)",
+            code="MANAGED_FAL_SUBMIT_HTTP_400",
+        )
 
 
 class ChunkedBody(httpx.AsyncByteStream):
@@ -161,6 +171,51 @@ async def test_marinara_test_video_placeholder_queues_text_to_video(client) -> N
     assert request.mode == "text_to_video"
     assert image is None
     assert image_mime is None
+
+
+@pytest.mark.asyncio
+async def test_job_log_includes_safe_upstream_code(tmp_path, caplog) -> None:
+    settings = Settings(
+        data_dir=tmp_path,
+        url_prefix="fox-secret",
+        api_key="k" * 24,
+        poll_interval_seconds=0.01,
+        retention_hours=48,
+        max_queued_jobs=3,
+    )
+    app = create_app(settings=settings, upstream=FailingUpstream())
+    with caplog.at_level("ERROR", logger="flux3-video-bridge"):
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://bridge"
+            ) as session:
+                queued = await session.post(
+                    "/fox-secret/prompt",
+                    json={
+                        "prompt": {
+                            "1": {
+                                "class_type": "HermesVideoGenerate",
+                                "inputs": {
+                                    "prompt": "A red fox turns toward the camera",
+                                    "duration_seconds": 5,
+                                    "aspect_ratio": "16:9",
+                                    "resolution": "720p",
+                                    "generate_audio": True,
+                                    "grounding": False,
+                                },
+                            }
+                        }
+                    },
+                )
+                job_id = queued.json()["prompt_id"]
+                for _ in range(100):
+                    history = (await session.get(f"/fox-secret/history/{job_id}")).json()[job_id]
+                    if history["status"]["completed"]:
+                        break
+                    await asyncio.sleep(0.01)
+
+    assert "MANAGED_FAL_SUBMIT_HTTP_400" in caplog.text
+    assert "Nous-managed FAL submission failed (HTTP 400)" not in caplog.text
 
 
 @pytest.mark.asyncio

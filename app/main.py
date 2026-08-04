@@ -170,7 +170,8 @@ def create_app(settings: Settings | None = None, upstream: Any | None = None) ->
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            logger.error("Video job %s failed (%s)", job_id, type(exc).__name__)
+            diagnostic_code = exc.code if isinstance(exc, UpstreamError) else type(exc).__name__
+            logger.error("Video job %s failed (%s)", job_id, diagnostic_code)
             public_error = (
                 str(exc)
                 if isinstance(exc, (UpstreamError, WorkflowError))
@@ -203,7 +204,7 @@ def create_app(settings: Settings | None = None, upstream: Any | None = None) ->
 
     app = FastAPI(
         title="Nous Managed Video Bridge",
-        version="0.2.1",
+        version="0.2.2",
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
