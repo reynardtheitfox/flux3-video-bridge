@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import dataclasses
 import json
 import logging
@@ -9,7 +11,7 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Optional
 
 import anyio
 from fastapi import FastAPI, File, Form, Header, HTTPException, Request, UploadFile
@@ -26,18 +28,25 @@ logger = logging.getLogger("flux3-video-bridge")
 
 
 class RequestBodyLimitMiddleware:
-    def __init__(self, app: ASGIApp, max_bytes: int) -> None:
+    def __init__(
+        self,
+        app: ASGIApp,
+        max_bytes: int,
+        path_limits: dict[str, int] | None = None,
+    ) -> None:
         self.app = app
         self.max_bytes = max_bytes
+        self.path_limits = path_limits or {}
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
+        max_bytes = self.path_limits.get(str(scope.get("path", "")), self.max_bytes)
         declared = dict(scope.get("headers", [])).get(b"content-length")
         if declared:
             try:
-                if int(declared) > self.max_bytes:
+                if int(declared) > max_bytes:
                     await JSONResponse({"detail": "Request body too large"}, status_code=413)(
                         scope, receive, send
                     )
@@ -57,7 +66,7 @@ class RequestBodyLimitMiddleware:
             message = await receive()
             if message["type"] == "http.request":
                 received += len(message.get("body", b""))
-                if received > self.max_bytes:
+                if received > max_bytes:
                     too_large = True
                     return {"type": "http.request", "body": b"", "more_body": False}
             return message
@@ -84,6 +93,38 @@ def _image_type(data: bytes) -> tuple[str, str] | None:
     if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
         return "webp", "image/webp"
     return None
+
+
+def _decode_inline_image(value: object, max_bytes: int) -> tuple[bytes, str]:
+    if not isinstance(value, str) or not value.startswith("data:"):
+        raise HTTPException(status_code=400, detail="Frame images must use inline data URLs")
+    header, separator, encoded = value.partition(",")
+    mime_by_header = {
+        "data:image/png;base64": "image/png",
+        "data:image/jpeg;base64": "image/jpeg",
+        "data:image/webp;base64": "image/webp",
+    }
+    declared_mime = mime_by_header.get(header.lower())
+    if not separator or declared_mime is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Only base64 PNG, JPEG, and WebP frame images are accepted",
+        )
+    try:
+        data = base64.b64decode(encoded, validate=True)
+    except (binascii.Error, ValueError):
+        raise HTTPException(status_code=400, detail="Frame image contains invalid base64 data") from None
+    if len(data) > max_bytes:
+        raise HTTPException(status_code=413, detail="Frame image exceeds configured upload limit")
+    detected = _image_type(data)
+    if detected is None or detected[1] != declared_mime:
+        raise HTTPException(status_code=400, detail="Frame image media type does not match its contents")
+    return data, detected[0]
+
+
+def _openrouter_json_limit(max_image_bytes: int) -> int:
+    encoded_image_bytes = 4 * ((max_image_bytes + 2) // 3)
+    return 2 * encoded_image_bytes + 1_048_576
 
 
 async def _is_mp4(path: Path) -> bool:
@@ -115,6 +156,7 @@ async def _read_json_object(request: Request, max_bytes: int = 1_048_576) -> dic
 
 def create_app(settings: Settings | None = None, upstream: Any | None = None) -> FastAPI:
     settings = settings or Settings.from_env()
+    openrouter_json_limit = _openrouter_json_limit(settings.max_upload_bytes)
     store = JobStore(settings.data_dir)
     queue: asyncio.Queue[str] = asyncio.Queue()
     worker_task: asyncio.Task[None] | None = None
@@ -204,7 +246,7 @@ def create_app(settings: Settings | None = None, upstream: Any | None = None) ->
 
     app = FastAPI(
         title="Nous Managed Video Bridge",
-        version="0.2.3",
+        version="0.2.4",
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
@@ -213,6 +255,7 @@ def create_app(settings: Settings | None = None, upstream: Any | None = None) ->
     app.add_middleware(
         RequestBodyLimitMiddleware,
         max_bytes=settings.max_upload_bytes + 1_048_576,
+        path_limits={"/v1/videos": openrouter_json_limit},
     )
     prefix = f"/{settings.url_prefix}"
 
@@ -339,13 +382,44 @@ def create_app(settings: Settings | None = None, upstream: Any | None = None) ->
             )
 
     @app.post("/v1/videos")
-    async def openrouter_create(request: Request, authorization: str | None = Header(None)) -> dict[str, str]:
+    async def openrouter_create(
+        request: Request,
+        authorization: Optional[str] = Header(None),  # noqa: UP045
+    ) -> dict[str, str]:
         require_bearer(authorization)
-        payload = await _read_json_object(request)
+        payload = await _read_json_object(request, max_bytes=openrouter_json_limit)
         model = payload.get("model", "pixverse-v6")
         if model != "pixverse-v6":
             raise HTTPException(status_code=400, detail="model must be pixverse-v6")
         duration = payload.get("duration", 10)
+        upload_name: str | None = None
+        frame_images = payload.get("frame_images")
+        if frame_images is not None:
+            if not isinstance(frame_images, list) or not 1 <= len(frame_images) <= 2:
+                raise HTTPException(status_code=400, detail="frame_images must contain one or two frames")
+            frames: dict[str, bytes] = {}
+            first_extension: str | None = None
+            for frame in frame_images:
+                if not isinstance(frame, dict) or frame.get("type") != "image_url":
+                    raise HTTPException(status_code=400, detail="Invalid frame image entry")
+                frame_type = frame.get("frame_type")
+                if frame_type not in {"first_frame", "last_frame"} or frame_type in frames:
+                    raise HTTPException(status_code=400, detail="Invalid or duplicate frame type")
+                image_url = frame.get("image_url")
+                if not isinstance(image_url, dict):
+                    raise HTTPException(status_code=400, detail="Invalid frame image URL")
+                data, extension = _decode_inline_image(image_url.get("url"), settings.max_upload_bytes)
+                frames[frame_type] = data
+                if frame_type == "first_frame":
+                    first_extension = extension
+            first_frame = frames.get("first_frame")
+            if first_frame is None or first_extension is None:
+                raise HTTPException(status_code=400, detail="frame_images requires a first_frame")
+            last_frame = frames.get("last_frame")
+            if last_frame is not None and last_frame != first_frame:
+                raise HTTPException(status_code=400, detail="Distinct last-frame images are not supported")
+            upload_name = f"{uuid.uuid4().hex}.{first_extension}"
+            await anyio.Path(store.upload_dir / upload_name).write_bytes(first_frame)
         workflow = {
             "1": {
                 "class_type": "HermesFlux3Video",
@@ -356,14 +430,20 @@ def create_app(settings: Settings | None = None, upstream: Any | None = None) ->
                     "resolution": payload.get("resolution", "720p"),
                     "generate_audio": payload.get("generate_audio", True),
                     "grounding": payload.get("grounding", True),
+                    **({"image": upload_name} if upload_name else {}),
                 },
             }
         }
         try:
-            video_request = parse_flux3_workflow(workflow)
-        except WorkflowError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        job_id = create_job(video_request)
+            try:
+                video_request = parse_flux3_workflow(workflow)
+            except WorkflowError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            job_id = create_job(video_request, upload_name)
+        except Exception:
+            if upload_name:
+                await anyio.Path(store.upload_dir / upload_name).unlink(missing_ok=True)
+            raise
         return {"id": job_id, "status": "pending"}
 
     @app.get("/v1/videos/{job_id}")

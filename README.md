@@ -2,7 +2,7 @@
 
 A narrow LAN sidecar that translates Marinara Engine's local ComfyUI video protocol (plus a deliberately small OpenRouter-like `/v1/videos` API) into Hermes Agent's Nous-managed FAL video queue.
 
-Release `0.2.3` is pinned to **PixVerse v6**. It does not use the retired FLUX 3 promotional gateway and cannot select premium FAL video families.
+Release `0.2.4` is pinned to **PixVerse v6**. It does not use the retired FLUX 3 promotional gateway and cannot select premium FAL video families.
 
 ## Why PixVerse v6
 
@@ -41,7 +41,7 @@ The bridge calls the deterministic video provider directly. It does not invoke a
 
 ## Marinara Engine configuration
 
-Use **Video Generation -> ComfyUI**.
+For Marinara's built-in video features, use **Video Generation -> ComfyUI**.
 
 - **Base URL:** the full private bridge URL, including the secret prefix
 - **API key:** blank for the prefixed ComfyUI connection
@@ -66,6 +66,19 @@ Use **Video Generation -> ComfyUI**.
 ```
 
 Marinara's unresolved literal `%reference_image_name%` is treated as no image for its text-only test request. Any other image name must match a validated upload belonging to that request lifecycle.
+
+### Calls 1.0.9 connection
+
+Calls 1.0.9 bundles an older video dispatcher that does not support Marinara's `comfyui` service identifier. Create a separate **Video Generation -> OpenRouter Video** connection for Calls:
+
+- **Base URL:** `http://192.168.8.82:8650/v1`
+- **API key:** the private `BRIDGE_API_KEY` value; never publish or screenshot it
+- **Model:** `pixverse-v6`
+- **Duration:** 5 seconds
+- **Aspect ratio:** 16:9
+- **Resolution:** 720p
+
+Select this connection in **Generate Clips**. The authenticated `/v1/videos` route accepts Calls' inline PNG/JPEG/WebP `first_frame` and uses it for PixVerse image-to-video. Calls currently duplicates the avatar as `last_frame` to request a loop; the bridge accepts that only when it is byte-for-byte identical to `first_frame`. Distinct last frames and remote frame URLs fail closed.
 
 > **Billing warning:** Marinara's **Test Video** button submits a real provider request. Deployment and health checks do not press it automatically.
 
@@ -112,7 +125,7 @@ Tests use fake managed queue handles and synthetic MP4 payloads. They do not sub
 The image is published as:
 
 ```text
-ghcr.io/reynardtheitfox/flux3-video-bridge:0.2.3
+ghcr.io/reynardtheitfox/flux3-video-bridge:0.2.4
 ```
 
 Production is controlled by Mini. Do not give the static-build host production write credentials. Verify the immutable image digest and GitHub release workflow before changing the running Compose image.

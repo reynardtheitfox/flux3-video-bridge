@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 from pathlib import Path
 
 import anyio
@@ -278,6 +279,228 @@ async def test_openrouter_routes_require_bearer(client) -> None:
 
 
 @pytest.mark.asyncio
+async def test_openrouter_calls_frames_queue_image_to_video(client) -> None:
+    session, upstream, _settings = client
+    image_url = f"data:image/png;base64,{base64.b64encode(PNG).decode('ascii')}"
+
+    accepted = await session.post(
+        "/v1/videos",
+        json={
+            "model": "pixverse-v6",
+            "prompt": "The fox gives a small, natural idle motion",
+            "duration": 5,
+            "aspect_ratio": "16:9",
+            "resolution": "720p",
+            "generate_audio": False,
+            "frame_images": [
+                {
+                    "type": "image_url",
+                    "image_url": {"url": image_url},
+                    "frame_type": "first_frame",
+                },
+                {
+                    "type": "image_url",
+                    "image_url": {"url": image_url},
+                    "frame_type": "last_frame",
+                },
+            ],
+        },
+        headers={"Authorization": "Bearer test-local-key"},
+    )
+
+    assert accepted.status_code == 200
+    for _ in range(100):
+        if upstream.submitted:
+            break
+        await asyncio.sleep(0.01)
+
+    assert upstream.submitted
+    request, image, image_mime = upstream.submitted[0]
+    assert request.mode == "image_to_video"
+    assert image == PNG
+    assert image_mime == "image/png"
+
+
+@pytest.mark.asyncio
+async def test_openrouter_rejects_distinct_last_frame(client) -> None:
+    session, upstream, _settings = client
+    first_url = f"data:image/png;base64,{base64.b64encode(PNG).decode('ascii')}"
+    last_url = f"data:image/png;base64,{base64.b64encode(PNG + b'different').decode('ascii')}"
+
+    response = await session.post(
+        "/v1/videos",
+        json={
+            "model": "pixverse-v6",
+            "prompt": "A seamless loop",
+            "duration": 5,
+            "frame_images": [
+                {
+                    "type": "image_url",
+                    "image_url": {"url": first_url},
+                    "frame_type": "first_frame",
+                },
+                {
+                    "type": "image_url",
+                    "image_url": {"url": last_url},
+                    "frame_type": "last_frame",
+                },
+            ],
+        },
+        headers={"Authorization": "Bearer test-local-key"},
+    )
+
+    assert response.status_code == 400
+    assert response.json()["detail"] == "Distinct last-frame images are not supported"
+    assert upstream.submitted == []
+
+
+@pytest.mark.asyncio
+async def test_openrouter_rejects_frame_over_decoded_upload_limit(tmp_path: Path) -> None:
+    settings = Settings(
+        data_dir=tmp_path,
+        url_prefix="bounded-prefix",
+        api_key="bounded-key",
+        max_upload_bytes=len(PNG) - 1,
+    )
+    upstream = FakeUpstream()
+    app = create_app(settings=settings, upstream=upstream)
+    image_url = f"data:image/png;base64,{base64.b64encode(PNG).decode('ascii')}"
+
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://bridge"
+        ) as session:
+            response = await session.post(
+                "/v1/videos",
+                json={
+                    "model": "pixverse-v6",
+                    "prompt": "A bounded frame",
+                    "duration": 5,
+                    "frame_images": [
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": image_url},
+                            "frame_type": "first_frame",
+                        }
+                    ],
+                },
+                headers={"Authorization": "Bearer bounded-key"},
+            )
+
+    assert response.status_code == 413
+    assert response.json()["detail"] == "Frame image exceeds configured upload limit"
+    assert upstream.submitted == []
+
+
+@pytest.mark.asyncio
+async def test_openrouter_accepts_encoded_frame_over_one_mebibyte(tmp_path: Path) -> None:
+    settings = Settings(
+        data_dir=tmp_path,
+        url_prefix="large-frame-prefix",
+        api_key="large-frame-key",
+        poll_interval_seconds=0.01,
+        max_upload_bytes=2 * 1024 * 1024,
+    )
+    upstream = FakeUpstream()
+    app = create_app(settings=settings, upstream=upstream)
+    large_png = PNG[:8] + b"\x00" * 1_100_000
+    image_url = f"data:image/png;base64,{base64.b64encode(large_png).decode('ascii')}"
+
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://bridge"
+        ) as session:
+            response = await session.post(
+                "/v1/videos",
+                json={
+                    "model": "pixverse-v6",
+                    "prompt": "A large but valid opening frame",
+                    "duration": 5,
+                    "frame_images": [
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": image_url},
+                            "frame_type": "first_frame",
+                        }
+                    ],
+                },
+                headers={"Authorization": "Bearer large-frame-key"},
+            )
+            for _ in range(100):
+                if upstream.submitted:
+                    break
+                await asyncio.sleep(0.01)
+
+    assert response.status_code == 200
+    assert upstream.submitted[0][1] == large_png
+    assert upstream.submitted[0][2] == "image/png"
+
+
+@pytest.mark.asyncio
+async def test_openrouter_validation_failure_removes_staged_frame(client) -> None:
+    session, upstream, settings = client
+    image_url = f"data:image/png;base64,{base64.b64encode(PNG).decode('ascii')}"
+
+    response = await session.post(
+        "/v1/videos",
+        json={
+            "model": "pixverse-v6",
+            "prompt": "",
+            "duration": 5,
+            "frame_images": [
+                {
+                    "type": "image_url",
+                    "image_url": {"url": image_url},
+                    "frame_type": "first_frame",
+                }
+            ],
+        },
+        headers={"Authorization": "Bearer test-local-key"},
+    )
+
+    assert response.status_code == 400
+    assert upstream.submitted == []
+    assert list((settings.data_dir / "uploads").iterdir()) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("image_url", "expected_detail"),
+    [
+        ("https://example.invalid/avatar.png", "Frame images must use inline data URLs"),
+        (
+            f"data:image/jpeg;base64,{base64.b64encode(PNG).decode('ascii')}",
+            "Frame image media type does not match its contents",
+        ),
+    ],
+)
+async def test_openrouter_rejects_unsafe_frame_sources(client, image_url, expected_detail) -> None:
+    session, upstream, settings = client
+
+    response = await session.post(
+        "/v1/videos",
+        json={
+            "model": "pixverse-v6",
+            "prompt": "A safe opening frame",
+            "duration": 5,
+            "frame_images": [
+                {
+                    "type": "image_url",
+                    "image_url": {"url": image_url},
+                    "frame_type": "first_frame",
+                }
+            ],
+        },
+        headers={"Authorization": "Bearer test-local-key"},
+    )
+
+    assert response.status_code == 400
+    assert response.json()["detail"] == expected_detail
+    assert upstream.submitted == []
+    assert list((settings.data_dir / "uploads").iterdir()) == []
+
+
+@pytest.mark.asyncio
 async def test_json_endpoints_reject_malformed_and_oversized_bodies(client) -> None:
     session, _upstream, _settings = client
     malformed = await session.post(
@@ -322,6 +545,36 @@ async def test_chunked_multipart_body_is_bounded(tmp_path: Path) -> None:
                 headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
             )
     assert response.status_code == 413
+
+
+@pytest.mark.asyncio
+async def test_openrouter_json_limit_does_not_expand_multipart_limit(tmp_path: Path) -> None:
+    settings = Settings(
+        data_dir=tmp_path,
+        url_prefix="scoped-limit-prefix",
+        api_key="scoped-limit-key",
+        max_upload_bytes=2 * 1024 * 1024,
+    )
+    app = create_app(settings=settings, upstream=FakeUpstream())
+    boundary = "scoped-boundary"
+    body = (
+        f"--{boundary}\r\n"
+        'Content-Disposition: form-data; name="image"; filename="large.png"\r\n'
+        "Content-Type: image/png\r\n\r\n"
+    ).encode() + b"x" * (4 * 1024 * 1024) + f"\r\n--{boundary}--\r\n".encode()
+
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://bridge"
+        ) as session:
+            response = await session.post(
+                "/scoped-limit-prefix/upload/image",
+                content=body,
+                headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            )
+
+    assert response.status_code == 413
+    assert response.json()["detail"] == "Request body too large"
 
 
 @pytest.mark.asyncio
