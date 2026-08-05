@@ -1,0 +1,35 @@
+name: image-tool-api-platform
+label: Image Tool API
+kind: platform
+version: 0.1.0
+description: >
+  Narrow HTTPS endpoint that dispatches Hermes Agent's configured image_generate
+  tool. It accepts text prompts and aspect ratios only, returns bounded image
+  bytes, and never exposes Hermes OAuth state.
+author: Reynard
+requires_env:
+  - name: HERMES_IMAGE_TOOL_API_KEY
+    description: "High-entropy bearer key used by the media bridge"
+    prompt: "Image Tool API bearer key"
+    password: true
+optional_env:
+  - name: HERMES_IMAGE_TOOL_HOST
+    description: "Listen address (default: 127.0.0.1)"
+    prompt: "Image Tool API listen address"
+    password: false
+  - name: HERMES_IMAGE_TOOL_PORT
+    description: "Listen port (default: 8646)"
+    prompt: "Image Tool API listen port"
+    password: false
+  - name: HERMES_IMAGE_TOOL_TLS_CERT
+    description: "Server certificate path; required for non-loopback binds"
+    prompt: "Image Tool API TLS certificate"
+    password: false
+  - name: HERMES_IMAGE_TOOL_TLS_KEY
+    description: "Server private-key path; required for non-loopback binds"
+    prompt: "Image Tool API TLS private key"
+    password: false
+  - name: HERMES_IMAGE_TOOL_ALLOWED_CIDRS
+    description: "Comma-separated source CIDRs; required for non-loopback binds"
+    prompt: "Image Tool API allowed source CIDRs"
+    password: false

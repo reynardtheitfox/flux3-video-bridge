@@ -23,15 +23,19 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.config import Settings
 from app.image_upstream import HermesImageClient
-from app.image_workflow import ImageRequest, image_request_from_dict, parse_image_workflow
+from app.image_workflow import (
+    ImageRequest,
+    image_request_from_dict,
+    parse_image_workflow,
+    parse_openai_image_request,
+)
 from app.store import JobStore
 from app.upstream import NousFalVideoClient, UpstreamError
 from app.workflow import Flux3Request, WorkflowError, parse_flux3_workflow
 
-logger = logging.getLogger("flux3-video-bridge")
+logger = logging.getLogger("marinara-hermes-media-bridge")
 _MAX_IMAGE_EDGE = 8_192
 _MAX_IMAGE_PIXELS = 16_777_216
-
 
 
 class RequestBodyLimitMiddleware:
@@ -51,41 +55,38 @@ class RequestBodyLimitMiddleware:
             return
         max_bytes = self.path_limits.get(str(scope.get("path", "")), self.max_bytes)
         declared = dict(scope.get("headers", [])).get(b"content-length")
+        declared_error: tuple[int, str] | None = None
         if declared:
             try:
                 if int(declared) > max_bytes:
-                    await JSONResponse({"detail": "Request body too large"}, status_code=413)(
-                        scope, receive, send
-                    )
-                    return
+                    declared_error = (413, "Request body too large")
             except ValueError:
-                await JSONResponse({"detail": "Invalid Content-Length"}, status_code=400)(
-                    scope, receive, send
-                )
-                return
+                declared_error = (400, "Invalid Content-Length")
 
         received = 0
-        too_large = False
+        request_error: tuple[int, str] | None = None
         override_sent = False
 
         async def limited_receive() -> Message:
-            nonlocal received, too_large
+            nonlocal received, request_error
+            if declared_error is not None:
+                request_error = declared_error
+                return {"type": "http.request", "body": b"", "more_body": False}
             message = await receive()
             if message["type"] == "http.request":
                 received += len(message.get("body", b""))
                 if received > max_bytes:
-                    too_large = True
+                    request_error = (413, "Request body too large")
                     return {"type": "http.request", "body": b"", "more_body": False}
             return message
 
         async def limited_send(message: Message) -> None:
             nonlocal override_sent
-            if too_large:
+            if request_error is not None:
                 if not override_sent:
                     override_sent = True
-                    await JSONResponse({"detail": "Request body too large"}, status_code=413)(
-                        scope, receive, send
-                    )
+                    status_code, detail = request_error
+                    await JSONResponse({"detail": detail}, status_code=status_code)(scope, receive, send)
                 return
             await send(message)
 
@@ -126,6 +127,38 @@ def _image_type(data: bytes) -> tuple[str, str] | None:
         ValueError,
     ):
         return None
+
+
+def _image_as_png(data: bytes, max_bytes: int) -> bytes:
+    detected = _image_type(data)
+    if detected is None:
+        raise ValueError("Generated image is malformed or unsafe")
+    if detected[0] == "png":
+        if len(data) > max_bytes:
+            raise ValueError("Generated PNG exceeds the configured limit")
+        return data
+
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(BytesIO(data)) as image:
+                image.load()
+                converted = image.convert("RGBA" if "A" in image.getbands() else "RGB")
+                output = BytesIO()
+                converted.save(output, format="PNG")
+                png = output.getvalue()
+    except (
+        Image.DecompressionBombError,
+        Image.DecompressionBombWarning,
+        OSError,
+        SyntaxError,
+        UnidentifiedImageError,
+        ValueError,
+    ) as exc:
+        raise ValueError("Generated image could not be normalized") from exc
+    if len(png) > max_bytes or _image_type(png) is None:
+        raise ValueError("Normalized PNG exceeds the configured limit or is invalid")
+    return png
 
 
 def _decode_inline_image(value: object, max_bytes: int) -> tuple[bytes, str]:
@@ -318,8 +351,9 @@ def create_app(
                 settings.image_tool_url,
                 settings.image_tool_api_key,
                 timeout_seconds=settings.image_tool_timeout_seconds,
+                ca_cert=settings.image_tool_ca_cert,
             )
-        worker_task = asyncio.create_task(worker(), name="flux3-video-worker")
+        worker_task = asyncio.create_task(worker(), name="media-generation-worker")
         for active_id in store.active_ids():
             queue.put_nowait(active_id)
         yield
@@ -338,7 +372,10 @@ def create_app(
     app.add_middleware(
         RequestBodyLimitMiddleware,
         max_bytes=settings.max_upload_bytes + 1_048_576,
-        path_limits={"/v1/videos": openrouter_json_limit},
+        path_limits={
+            "/v1/videos": openrouter_json_limit,
+            "/v1/images/generations": 96 * 1024,
+        },
     )
     prefix = f"/{settings.url_prefix}"
 
@@ -373,7 +410,7 @@ def create_app(
 
     @app.get(prefix)
     async def comfyui_root() -> dict[str, str]:
-        return {"status": "ok", "service": "flux3-video-bridge"}
+        return {"status": "ok", "service": "marinara-hermes-media-bridge"}
 
     @app.get(f"{prefix}/system_stats")
     async def comfyui_system_stats() -> dict[str, object]:
@@ -578,6 +615,49 @@ def create_app(
             return await _create_openrouter_video(request)
         finally:
             openrouter_validation_slot.release()
+
+    async def wait_for_image_job(job_id: str) -> dict[str, Any]:
+        deadline = time.monotonic() + settings.image_tool_timeout_seconds + 30
+        while True:
+            job = store.get(job_id)
+            if job is None:
+                raise HTTPException(status_code=502, detail="Image generation state was lost")
+            if job["status"] in {"completed", "failed"}:
+                return job
+            if time.monotonic() >= deadline:
+                raise HTTPException(status_code=504, detail="Image generation timed out")
+            await asyncio.sleep(min(settings.poll_interval_seconds, 0.1))
+
+    @app.post("/v1/images/generations")
+    async def openai_image_generation(
+        request: Request,
+        authorization: Optional[str] = Header(None),  # noqa: UP045
+    ) -> dict[str, object]:
+        require_bearer(authorization)
+        if resolved_image_upstream is None:
+            raise HTTPException(status_code=503, detail="Hermes image generation is not configured")
+        if store.active_count() >= settings.max_queued_jobs:
+            raise HTTPException(status_code=429, detail="Generation queue is full")
+        payload = await _read_json_object(request, max_bytes=96 * 1024)
+        try:
+            image_request = parse_openai_image_request(payload)
+        except WorkflowError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        job_id = create_image_job(image_request)
+        job = await wait_for_image_job(job_id)
+        if job["status"] != "completed" or not job.get("result_filename"):
+            raise HTTPException(status_code=502, detail="Image generation failed")
+        result_path = store.result_dir / Path(str(job["result_filename"])).name
+        try:
+            image_data = await anyio.Path(result_path).read_bytes()
+            png = await anyio.to_thread.run_sync(_image_as_png, image_data, settings.max_image_bytes)
+        except (OSError, ValueError):
+            raise HTTPException(status_code=502, detail="Image generation result was invalid") from None
+        return {
+            "created": int(job["created_at"]),
+            "data": [{"b64_json": base64.b64encode(png).decode("ascii")}],
+        }
 
     @app.get("/v1/videos/{job_id}")
     async def openrouter_status(job_id: str, authorization: str | None = Header(None)) -> JSONResponse:

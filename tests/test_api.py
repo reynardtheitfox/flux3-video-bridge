@@ -4,11 +4,13 @@ import asyncio
 import base64
 import struct
 import zlib
+from io import BytesIO
 from pathlib import Path
 
 import anyio
 import httpx
 import pytest
+from PIL import Image
 
 from app.config import Settings
 from app.main import create_app
@@ -81,8 +83,9 @@ class FailingUpstream:
 
 
 class FakeImageUpstream:
-    def __init__(self) -> None:
+    def __init__(self, result: bytes = PNG) -> None:
         self.submitted: list[object] = []
+        self.result = result
 
     async def generate_to(
         self,
@@ -93,10 +96,16 @@ class FakeImageUpstream:
         idempotency_key: str,
     ) -> str:
         assert idempotency_key
-        assert max_bytes >= len(PNG)
+        assert max_bytes >= len(self.result)
         self.submitted.append(request)
-        await anyio.Path(destination).write_bytes(PNG)
-        return "png"
+        await anyio.Path(destination).write_bytes(self.result)
+        return "image"
+
+
+class FailingImageUpstream:
+    async def generate_to(self, *args, **kwargs) -> None:
+        del args, kwargs
+        raise UpstreamError("Hermes image generation failed", code="HERMES_IMAGE_FAILED")
 
 
 class ChunkedBody(httpx.AsyncByteStream):
@@ -106,6 +115,16 @@ class ChunkedBody(httpx.AsyncByteStream):
     async def __aiter__(self):
         for chunk in self.chunks:
             yield chunk
+
+
+class TrackingBody(httpx.AsyncByteStream):
+    def __init__(self, body: bytes) -> None:
+        self.body = body
+        self.consumed = False
+
+    async def __aiter__(self):
+        self.consumed = True
+        yield self.body
 
 
 @pytest.fixture
@@ -125,6 +144,29 @@ async def client(tmp_path: Path):
             transport=httpx.ASGITransport(app=app), base_url="http://bridge"
         ) as session:
             yield session, upstream, settings
+
+
+@pytest.fixture
+async def image_client(tmp_path: Path):
+    settings = Settings(
+        data_dir=tmp_path,
+        url_prefix="image-api-prefix",
+        api_key="image-api-key",
+        poll_interval_seconds=0.001,
+        retention_hours=48,
+        max_queued_jobs=3,
+    )
+    image_upstream = FakeImageUpstream()
+    app = create_app(
+        settings=settings,
+        upstream=FakeUpstream(),
+        image_upstream=image_upstream,
+    )
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://bridge"
+        ) as session:
+            yield session, image_upstream, settings
 
 
 @pytest.mark.asyncio
@@ -246,6 +288,271 @@ async def test_comfyui_image_generation_lifecycle_uses_hermes_tool(tmp_path: Pat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("size", "expected_aspect"),
+    [
+        ("1536x1024", "landscape"),
+        ("1024x1536", "portrait"),
+        ("1024x1024", "square"),
+    ],
+)
+async def test_openai_image_generations_accepts_marinara_payload(
+    image_client, size: str, expected_aspect: str
+) -> None:
+    session, image_upstream, _settings = image_client
+
+    response = await session.post(
+        "/v1/images/generations",
+        headers={"Authorization": "Bearer image-api-key"},
+        json={
+            "model": "gpt-image-2-medium",
+            "prompt": "A white arctic fox beneath the stars",
+            "n": 1,
+            "size": size,
+            "output_format": "png",
+        },
+    )
+
+    assert response.status_code == 200
+    assert set(response.json()) == {"created", "data"}
+    assert base64.b64decode(response.json()["data"][0]["b64_json"], validate=True) == PNG
+    assert len(image_upstream.submitted) == 1
+    request = image_upstream.submitted[0]
+    assert request.prompt == "A white arctic fox beneath the stars"
+    assert request.aspect_ratio == expected_aspect
+
+
+@pytest.mark.asyncio
+async def test_openai_image_generations_requires_auth_before_reading_body(image_client) -> None:
+    session, image_upstream, _settings = image_client
+    body = TrackingBody(b'{"prompt":"must not be read"}')
+
+    response = await session.post(
+        "/v1/images/generations",
+        content=body,
+        headers={"Content-Type": "application/json"},
+    )
+
+    assert response.status_code == 401
+    assert body.consumed is False
+    assert image_upstream.submitted == []
+
+
+@pytest.mark.asyncio
+async def test_openai_image_generations_authenticates_before_declared_body_limit(image_client) -> None:
+    session, image_upstream, _settings = image_client
+    body = TrackingBody(b'{"prompt":"must not be read"}')
+
+    response = await session.post(
+        "/v1/images/generations",
+        content=body,
+        headers={
+            "Content-Type": "application/json",
+            "Content-Length": "1000000",
+        },
+    )
+
+    assert response.status_code == 401
+    assert body.consumed is False
+    assert image_upstream.submitted == []
+
+
+@pytest.mark.asyncio
+async def test_openai_image_generations_enforces_declared_body_limit_after_auth(image_client) -> None:
+    session, image_upstream, _settings = image_client
+    body = TrackingBody(b'{"prompt":"must not be read"}')
+
+    response = await session.post(
+        "/v1/images/generations",
+        content=body,
+        headers={
+            "Authorization": "Bearer image-api-key",
+            "Content-Type": "application/json",
+            "Content-Length": "1000000",
+        },
+    )
+
+    assert response.status_code == 413
+    assert response.json()["detail"] == "Request body too large"
+    assert body.consumed is False
+    assert image_upstream.submitted == []
+
+
+@pytest.mark.asyncio
+async def test_openai_image_generations_rejects_full_queue_before_reading_body(tmp_path: Path) -> None:
+    settings = Settings(
+        data_dir=tmp_path,
+        url_prefix="image-full-prefix",
+        api_key="image-full-key",
+        max_queued_jobs=1,
+        poll_interval_seconds=0.001,
+    )
+    image_upstream = FakeImageUpstream()
+    app = create_app(
+        settings=settings,
+        upstream=FakeUpstream(),
+        image_upstream=image_upstream,
+    )
+
+    async with app.router.lifespan_context(app):
+        JobStore(tmp_path).create({"kind": "image", "prompt": "already queued", "aspect_ratio": "square"})
+        body = TrackingBody(b'{"prompt":"must not be read"}')
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://bridge"
+        ) as session:
+            response = await session.post(
+                "/v1/images/generations",
+                content=body,
+                headers={
+                    "Authorization": "Bearer image-full-key",
+                    "Content-Type": "application/json",
+                },
+            )
+
+    assert response.status_code == 429
+    assert response.json()["detail"] == "Generation queue is full"
+    assert body.consumed is False
+    assert image_upstream.submitted == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("payload", "expected_detail"),
+    [
+        ({"prompt": "", "n": 1, "size": "1024x1024"}, "prompt must be a non-empty string"),
+        ({"prompt": "safe", "n": 2, "size": "1024x1024"}, "n must be 1"),
+        ({"prompt": "safe", "n": 1, "size": "1024"}, "size must use WIDTHxHEIGHT"),
+        (
+            {"prompt": "safe", "n": 1, "size": "1024x1024", "response_format": "url"},
+            "response_format must be b64_json",
+        ),
+        (
+            {"prompt": "safe", "n": 1, "size": "1024x1024", "output_format": "jpeg"},
+            "output_format must be png",
+        ),
+        (
+            {"prompt": "safe", "n": 1, "size": "1024x1024", "background": []},
+            "background must be auto or opaque",
+        ),
+        (
+            {"prompt": "safe", "n": 1, "size": "1024x1024", "remote_url": "https://x"},
+            "unsupported image generation fields: remote_url",
+        ),
+    ],
+)
+async def test_openai_image_generations_rejects_unsupported_payloads(
+    image_client, payload: dict[str, object], expected_detail: str
+) -> None:
+    session, image_upstream, _settings = image_client
+
+    response = await session.post(
+        "/v1/images/generations",
+        headers={"Authorization": "Bearer image-api-key"},
+        json=payload,
+    )
+
+    assert response.status_code == 400
+    assert response.json()["detail"] == expected_detail
+    assert image_upstream.submitted == []
+
+
+@pytest.mark.asyncio
+async def test_openai_image_generations_normalizes_jpeg_result_to_png(tmp_path: Path) -> None:
+    buffer = BytesIO()
+    Image.new("RGB", (2, 1), (210, 90, 40)).save(buffer, format="JPEG")
+    image_upstream = FakeImageUpstream(buffer.getvalue())
+    settings = Settings(
+        data_dir=tmp_path,
+        url_prefix="image-jpeg-prefix",
+        api_key="image-jpeg-key",
+        poll_interval_seconds=0.001,
+    )
+    app = create_app(
+        settings=settings,
+        upstream=FakeUpstream(),
+        image_upstream=image_upstream,
+    )
+
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://bridge"
+        ) as session:
+            response = await session.post(
+                "/v1/images/generations",
+                headers={"Authorization": "Bearer image-jpeg-key"},
+                json={"prompt": "normalize", "n": 1, "size": "1024x1024"},
+            )
+
+    assert response.status_code == 200
+    decoded = base64.b64decode(response.json()["data"][0]["b64_json"], validate=True)
+    assert decoded.startswith(b"\x89PNG\r\n\x1a\n")
+    with Image.open(BytesIO(decoded)) as image:
+        assert image.format == "PNG"
+        assert image.size == (2, 1)
+
+
+@pytest.mark.asyncio
+async def test_openai_image_generations_accepts_maximum_unicode_prompt(tmp_path: Path) -> None:
+    settings = Settings(
+        data_dir=tmp_path,
+        url_prefix="image-unicode-prefix",
+        api_key="image-unicode-key",
+        poll_interval_seconds=0.001,
+    )
+    app = create_app(
+        settings=settings,
+        upstream=FakeUpstream(),
+        image_upstream=FakeImageUpstream(),
+    )
+
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://bridge"
+        ) as session:
+            response = await session.post(
+                "/v1/images/generations",
+                headers={"Authorization": "Bearer image-unicode-key"},
+                json={
+                    "model": "gpt-image-2-medium",
+                    "prompt": "🦊" * 20_000,
+                    "n": 1,
+                    "size": "1024x1024",
+                    "output_format": "png",
+                },
+            )
+
+    assert response.status_code == 200, response.text
+
+
+@pytest.mark.asyncio
+async def test_openai_image_generations_sanitizes_worker_failure(tmp_path: Path) -> None:
+    settings = Settings(
+        data_dir=tmp_path,
+        url_prefix="image-fail-prefix",
+        api_key="image-fail-key",
+        poll_interval_seconds=0.001,
+    )
+    app = create_app(
+        settings=settings,
+        upstream=FakeUpstream(),
+        image_upstream=FailingImageUpstream(),
+    )
+
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://bridge"
+        ) as session:
+            response = await session.post(
+                "/v1/images/generations",
+                headers={"Authorization": "Bearer image-fail-key"},
+                json={"prompt": "fail safely", "n": 1, "size": "1024x1024"},
+            )
+
+    assert response.status_code == 502
+    assert response.json()["detail"] == "Image generation failed"
+
+
+@pytest.mark.asyncio
 async def test_comfyui_image_generation_fails_immediately_when_not_configured(client) -> None:
     session, _upstream, _settings = client
 
@@ -313,7 +620,7 @@ async def test_job_log_includes_safe_upstream_code(tmp_path, caplog) -> None:
         max_queued_jobs=3,
     )
     app = create_app(settings=settings, upstream=FailingUpstream())
-    with caplog.at_level("ERROR", logger="flux3-video-bridge"):
+    with caplog.at_level("ERROR", logger="marinara-hermes-media-bridge"):
         async with app.router.lifespan_context(app):
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app), base_url="http://bridge"
@@ -360,7 +667,7 @@ async def test_marinara_comfyui_discovery_is_narrow(client) -> None:
 
     root = await session.get("/fox-secret")
     assert root.status_code == 200
-    assert root.json() == {"status": "ok", "service": "flux3-video-bridge"}
+    assert root.json() == {"status": "ok", "service": "marinara-hermes-media-bridge"}
 
     stats = await session.get("/fox-secret/system_stats")
     assert stats.status_code == 200
@@ -459,9 +766,7 @@ async def test_openrouter_rejects_full_queue_before_reading_body(tmp_path: Path)
         yield b'{"model":"pixverse-v6","prompt":"must not parse","duration":5}'
 
     app = create_app(settings=settings, upstream=FakeUpstream())
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://bridge"
-    ) as session:
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://bridge") as session:
         response = await session.post(
             "/v1/videos",
             content=body_that_must_not_be_read(),
@@ -827,10 +1132,14 @@ async def test_openrouter_json_limit_does_not_expand_multipart_limit(tmp_path: P
     app = create_app(settings=settings, upstream=FakeUpstream())
     boundary = "scoped-boundary"
     body = (
-        f"--{boundary}\r\n"
-        'Content-Disposition: form-data; name="image"; filename="large.png"\r\n'
-        "Content-Type: image/png\r\n\r\n"
-    ).encode() + b"x" * (4 * 1024 * 1024) + f"\r\n--{boundary}--\r\n".encode()
+        (
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="image"; filename="large.png"\r\n'
+            "Content-Type: image/png\r\n\r\n"
+        ).encode()
+        + b"x" * (4 * 1024 * 1024)
+        + f"\r\n--{boundary}--\r\n".encode()
+    )
 
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(
@@ -877,9 +1186,7 @@ async def test_openrouter_video_content_rejects_completed_image_job(tmp_path: Pa
         poll_interval_seconds=0.001,
     )
     store = JobStore(tmp_path)
-    job_id = store.create(
-        {"kind": "image", "prompt": "image only", "aspect_ratio": "square"}
-    )
+    job_id = store.create({"kind": "image", "prompt": "image only", "aspect_ratio": "square"})
     filename = f"{job_id}.png"
     (store.result_dir / filename).write_bytes(PNG)
     store.update(job_id, status="completed", result_filename=filename)
@@ -946,9 +1253,7 @@ async def test_restart_does_not_resubmit_unknown_image_generation(tmp_path: Path
         poll_interval_seconds=0.001,
     )
     store = JobStore(tmp_path)
-    job_id = store.create(
-        {"kind": "image", "prompt": "do not duplicate", "aspect_ratio": "square"}
-    )
+    job_id = store.create({"kind": "image", "prompt": "do not duplicate", "aspect_ratio": "square"})
     store.update(job_id, status="submitting")
     image_upstream = FakeImageUpstream()
     app = create_app(

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import ipaddress
+import ssl
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +14,15 @@ from .upstream import UpstreamError
 _ALLOWED_CONTENT_TYPES = frozenset({"image/png", "image/jpeg", "image/webp"})
 
 
+def _is_loopback_host(host: str) -> bool:
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 class HermesImageClient:
     def __init__(
         self,
@@ -19,6 +30,7 @@ class HermesImageClient:
         api_key: str,
         *,
         timeout_seconds: float = 600.0,
+        ca_cert: Path | None = None,
         transport: Any | None = None,
     ) -> None:
         url = httpx.URL(base_url.strip())
@@ -28,14 +40,26 @@ class HermesImageClient:
             raise ValueError("Hermes image tool URL must not contain credentials, query, or fragment")
         if url.path not in {"", "/"}:
             raise ValueError("Hermes image tool URL must not contain a path")
+        if url.scheme == "http" and not _is_loopback_host(url.host):
+            raise ValueError("Hermes image tool URL must use HTTPS outside loopback")
         if not api_key:
             raise ValueError("Hermes image tool API key is required")
         if timeout_seconds <= 0:
             raise ValueError("Hermes image tool timeout must be positive")
+        if ca_cert is not None:
+            if url.scheme != "https":
+                raise ValueError("Hermes image tool CA certificate requires HTTPS")
+            ca_path = Path(ca_cert)
+            if not ca_path.is_file():
+                raise ValueError("Hermes image tool CA certificate was not found")
+            verify: bool | ssl.SSLContext = ssl.create_default_context(cafile=str(ca_path))
+        else:
+            verify = True
         self._url = f"{str(url).rstrip('/')}/v1/image-generate"
         self._api_key = api_key
         self._timeout = httpx.Timeout(timeout_seconds)
         self._transport = transport
+        self._verify = verify
 
     async def generate_to(
         self,
@@ -59,7 +83,9 @@ class HermesImageClient:
             async with httpx.AsyncClient(
                 timeout=self._timeout,
                 transport=self._transport,
+                verify=self._verify,
                 follow_redirects=False,
+                trust_env=False,
             ) as client:
                 async with client.stream("POST", self._url, headers=headers, json=payload) as response:
                     if response.status_code != 200:

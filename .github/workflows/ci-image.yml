@@ -9,77 +9,109 @@ on:
 
 permissions:
   contents: read
-  packages: write
+  packages: read
 
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - name: Validate release tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "Release tags must use vMAJOR.MINOR.PATCH without suffixes" >&2
+            exit 1
+          fi
       - uses: astral-sh/setup-uv@v6
         with:
           enable-cache: true
       - run: uv sync --dev --frozen
       - run: uv run --frozen pytest
       - run: uv run --frozen ruff check app tests
+      - run: uv run --frozen ruff format --check app tests
+      - name: Scan bridge source
+        run: uvx bandit -q -r app
+      - name: Build bridge artifacts
+        run: uv build
+      - name: Test companion Image Tool API plugin
+        working-directory: plugins/image-tool-api
+        run: |
+          uv sync --dev --frozen
+          uv run --frozen pytest
+          uv run --frozen ruff check image_tool_api tests
+          uv run --frozen ruff format --check image_tool_api tests
+          uvx bandit -q -r image_tool_api
+          uv build
       - name: Export frozen runtime dependencies
         run: >-
           uv export --frozen --no-dev --no-emit-project --format requirements-txt
           --output-file /tmp/runtime-requirements.txt
+      - name: Export frozen plugin runtime dependencies
+        working-directory: plugins/image-tool-api
+        run: >-
+          uv export --frozen --no-dev --no-emit-project --format requirements-txt
+          --output-file /tmp/plugin-runtime-requirements.txt
       - name: Audit frozen runtime dependencies
         run: uvx pip-audit -r /tmp/runtime-requirements.txt
-      - name: Check patch integrity
-        run: git diff --check
+      - name: Audit frozen plugin runtime dependencies
+        run: uvx pip-audit -r /tmp/plugin-runtime-requirements.txt
+      - name: Check committed tree integrity
+        run: git diff-tree --check --root -m HEAD
 
   image:
+    if: github.event_name == 'pull_request' || startsWith(github.ref, 'refs/tags/v')
     needs: test
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
-      - name: Build pull-request image
-        if: github.event_name == 'pull_request'
+      - name: Build validation image
         uses: docker/build-push-action@v6
         with:
           context: .
           load: true
-          tags: flux3-video-bridge:ci
+          tags: marinara-hermes-media-bridge:ci
       - name: Verify pinned runtime contract
-        if: github.event_name == 'pull_request'
         run: |
-          docker run --rm --entrypoint sh flux3-video-bridge:ci -c \
+          docker run --rm --entrypoint sh marinara-hermes-media-bridge:ci -c \
             'test "$(id -u hermes)" = 1000 && test "$(id -g hermes)" = 10000'
           auth_dir="$(mktemp -d)"
           chmod 0777 "$auth_dir"
           trap 'rm -rf "$auth_dir"' EXIT
           docker run --rm --entrypoint /command/s6-setuidgid \
-            -v "$auth_dir:/nous-shared:ro" flux3-video-bridge:ci \
+            -v "$auth_dir:/nous-shared:ro" marinara-hermes-media-bridge:ci \
             hermes sh -c 'test ! -w /nous-shared'
           docker run --rm --read-only \
             --tmpfs /tmp:size=64m,mode=1777 \
             --tmpfs /opt/data:size=1m,mode=0555 \
-            --entrypoint /command/s6-setuidgid flux3-video-bridge:ci \
+            --entrypoint /command/s6-setuidgid marinara-hermes-media-bridge:ci \
             hermes sh -c 'test ! -w /opt/data'
-          docker run --rm --entrypoint /opt/hermes/.venv/bin/python flux3-video-bridge:ci -c \
+          docker run --rm --entrypoint /opt/hermes/.venv/bin/python marinara-hermes-media-bridge:ci -c \
             "from importlib.metadata import version; expected={'anyio':'4.12.1','fal-client':'0.13.1','fastapi':'0.141.1','httpx':'0.28.1','pillow':'12.3.0','python-multipart':'0.0.32','starlette':'1.3.1','uvicorn':'0.41.0'}; assert all(version(k)==v for k,v in expected.items()); from tools.fal_common import _ManagedFalSyncClient; from tools.managed_tool_gateway import build_vendor_gateway_url; from tools.url_safety import create_ssrf_safe_async_client"
       - uses: docker/login-action@v3
-        if: github.event_name != 'pull_request'
+        if: startsWith(github.ref, 'refs/tags/v')
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - uses: docker/metadata-action@v5
-        if: github.event_name != 'pull_request'
+        if: startsWith(github.ref, 'refs/tags/v')
         id: meta
         with:
-          images: ghcr.io/reynardtheitfox/flux3-video-bridge
+          images: ghcr.io/reynardtheitfox/marinara-hermes-media-bridge
           tags: |
             type=semver,pattern={{version}},enable=${{ startsWith(github.ref, 'refs/tags/v') }}
-            type=raw,value=latest,enable={{is_default_branch}}
+            type=semver,pattern=v{{version}},enable=${{ startsWith(github.ref, 'refs/tags/v') }}
             type=sha,prefix=sha-
-            type=ref,event=tag
       - uses: docker/build-push-action@v6
-        if: github.event_name != 'pull_request'
+        if: startsWith(github.ref, 'refs/tags/v')
         with:
           context: .
           push: true

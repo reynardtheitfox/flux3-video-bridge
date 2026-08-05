@@ -19,7 +19,7 @@ async def test_hermes_image_client_sends_narrow_authenticated_request(tmp_path: 
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen.append(request)
-        assert request.url == "http://192.168.8.218:8646/v1/image-generate"
+        assert request.url == "https://192.168.8.218:8646/v1/image-generate"
         assert request.headers["Authorization"] == "Bearer image-tool-key"
         assert json.loads(request.content) == {
             "prompt": "A white arctic fox beneath the stars",
@@ -28,7 +28,7 @@ async def test_hermes_image_client_sends_narrow_authenticated_request(tmp_path: 
         return httpx.Response(200, headers={"Content-Type": "image/png"}, content=PNG)
 
     client = HermesImageClient(
-        "http://192.168.8.218:8646",
+        "https://192.168.8.218:8646",
         "image-tool-key",
         transport=httpx.MockTransport(handler),
     )
@@ -51,7 +51,7 @@ async def test_hermes_image_client_rejects_oversized_response(tmp_path: Path) ->
         return httpx.Response(200, headers={"Content-Type": "image/png"}, content=PNG)
 
     client = HermesImageClient(
-        "http://192.168.8.218:8646",
+        "https://192.168.8.218:8646",
         "image-tool-key",
         transport=httpx.MockTransport(handler),
     )
@@ -65,3 +65,12 @@ async def test_hermes_image_client_rejects_oversized_response(tmp_path: Path) ->
         )
 
     assert not (tmp_path / "oversized.tmp").exists()
+
+
+def test_hermes_image_client_rejects_plaintext_remote_endpoint() -> None:
+    with pytest.raises(ValueError, match="HTTPS"):
+        HermesImageClient("http://192.168.8.218:8646", "image-tool-key")
+
+
+def test_hermes_image_client_allows_loopback_http_for_development() -> None:
+    HermesImageClient("http://127.0.0.1:8646", "image-tool-key")

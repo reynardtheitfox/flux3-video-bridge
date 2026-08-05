@@ -9,7 +9,11 @@ from .workflow import WorkflowError
 
 _ALLOWED_ASPECT_RATIOS = frozenset({"landscape", "square", "portrait"})
 _ALLOWED_INPUTS = frozenset({"prompt", "aspect_ratio", "width", "height"})
+_ALLOWED_OPENAI_FIELDS = frozenset(
+    {"prompt", "model", "n", "size", "response_format", "output_format", "background", "quality"}
+)
 _DECIMAL_INTEGER = re.compile(r"[0-9]+")
+_OPENAI_SIZE = re.compile(r"([0-9]+)x([0-9]+)")
 
 
 @dataclass(frozen=True)
@@ -73,6 +77,46 @@ def parse_image_workflow(workflow: object) -> ImageRequest:
         raise WorkflowError("Hermes image aspect_ratio must be landscape, square, or portrait")
 
     return ImageRequest(prompt=prompt, aspect_ratio=aspect_ratio)
+
+
+def parse_openai_image_request(payload: dict[str, Any]) -> ImageRequest:
+    unknown = sorted(set(payload) - _ALLOWED_OPENAI_FIELDS)
+    if unknown:
+        raise WorkflowError(f"unsupported image generation fields: {', '.join(unknown)}")
+
+    prompt = payload.get("prompt")
+    if not isinstance(prompt, str) or not prompt.strip():
+        raise WorkflowError("prompt must be a non-empty string")
+    prompt = prompt.strip()
+    if len(prompt) > 20_000:
+        raise WorkflowError("prompt exceeds 20000 characters")
+
+    model = payload.get("model")
+    if model is not None and (not isinstance(model, str) or not model.strip() or len(model) > 200):
+        raise WorkflowError("model must be a non-empty string of at most 200 characters")
+
+    count = payload.get("n", 1)
+    if isinstance(count, bool) or count != 1:
+        raise WorkflowError("n must be 1")
+
+    size = payload.get("size", "1024x1024")
+    match = _OPENAI_SIZE.fullmatch(size) if isinstance(size, str) else None
+    if match is None:
+        raise WorkflowError("size must use WIDTHxHEIGHT")
+    width = _dimension(match.group(1), "width")
+    height = _dimension(match.group(2), "height")
+
+    if payload.get("response_format", "b64_json") != "b64_json":
+        raise WorkflowError("response_format must be b64_json")
+    if payload.get("output_format", "png") != "png":
+        raise WorkflowError("output_format must be png")
+    background = payload.get("background", "auto")
+    if not isinstance(background, str) or background not in {"auto", "opaque"}:
+        raise WorkflowError("background must be auto or opaque")
+    if payload.get("quality", "auto") != "auto":
+        raise WorkflowError("quality must be auto")
+
+    return ImageRequest(prompt=prompt, aspect_ratio=_aspect_from_dimensions(width, height))
 
 
 def image_request_from_dict(payload: dict[str, Any]) -> ImageRequest:
