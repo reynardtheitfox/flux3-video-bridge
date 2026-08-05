@@ -34,6 +34,22 @@ hermes plugins install \
 
 The current Hermes installer accepts Git URLs or `owner/repository[/subdirectory]`; it does not accept an ordinary local filesystem path. The host must include the generic plugin runtime contracts for `register_platform(..., binds_port=True)` and `cache_image_from_url(..., max_bytes=...)`. Enablement fails closed on an older host rather than silently starting an unguarded listener or an uncapped materializer.
 
+### Upgrade from the original `image-tool-api-platform` manifest
+
+The initial manifest used hyphens in its plugin identity while the adapter registers the platform as `image_tool_api`. Hermes derives a lazy platform loader by removing the `-platform` suffix, so an in-place update requires a coordinated enablement migration before the next restart.
+
+Back up the current Hermes configuration and both installed manifests first. Then install the corrected manifests and, **before restarting Hermes**, enable the corrected identity with the list-aware plugin command:
+
+```bash
+hermes plugins enable image_tool_api-platform
+hermes config check
+hermes plugins list --plain --no-bundled
+```
+
+Do not use `hermes config set plugins.enabled` for this migration: Hermes releases differ in how that command coerces JSON-looking strings, and a scalar value would invalidate the plugin allow-list. `hermes plugins enable` performs the supported list-aware update and preserves every unrelated enabled plugin.
+
+The running gateway retains its already-loaded plugin state while these disk changes are staged. If the enable or config check fails, restore the old manifests and do not restart. After success, keep both identities in `plugins.enabled` throughout the rollback window: the corrected manifest uses `image_tool_api-platform`, while the previous manifest uses `image-tool-api-platform`. The unused entry is inert, and retaining both makes either manifest version restart-safe. Remove the obsolete identity only after the old plugin rollback has been retired.
+
 Enable this platform in exactly one profile. Hermes' multiplex policy rejects the listener in secondary profiles before any duplicate bind is attempted.
 
 ```yaml

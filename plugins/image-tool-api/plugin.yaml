@@ -1,4 +1,4 @@
-name: image-tool-api-platform
+name: image_tool_api-platform
 label: Image Tool API
 kind: platform
 version: 0.1.0

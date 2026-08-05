@@ -15,6 +15,22 @@ def test_plugin_has_no_third_party_runtime_dependencies() -> None:
     assert project["project"]["dependencies"] == []
 
 
+def test_manifest_name_matches_registered_platform_for_lazy_loading() -> None:
+    from image_tool_api.adapter import PLATFORM_NAME
+
+    for manifest_path in (
+        PROJECT_ROOT / "plugin.yaml",
+        PROJECT_ROOT / "image_tool_api" / "plugin.yaml",
+    ):
+        manifest = manifest_path.read_text(encoding="utf-8")
+        manifest_name = next(
+            line.removeprefix("name:").strip()
+            for line in manifest.splitlines()
+            if line.startswith("name:")
+        )
+        assert manifest_name == f"{PLATFORM_NAME}-platform"
+
+
 def test_release_artifacts_include_plugin_manifest(tmp_path: Path) -> None:
     subprocess.run(
         ["uv", "build", "--out-dir", str(tmp_path)],
