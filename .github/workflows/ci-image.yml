@@ -22,7 +22,14 @@ jobs:
       - run: uv sync --dev --frozen
       - run: uv run --frozen pytest
       - run: uv run --frozen ruff check app tests
-      - run: uv export --frozen --format requirements-txt | uvx pip-audit -r /dev/stdin
+      - name: Export frozen runtime dependencies
+        run: >-
+          uv export --frozen --no-dev --no-emit-project --format requirements-txt
+          --output-file /tmp/runtime-requirements.txt
+      - name: Audit frozen runtime dependencies
+        run: uvx pip-audit -r /tmp/runtime-requirements.txt
+      - name: Check patch integrity
+        run: git diff --check
 
   image:
     needs: test
