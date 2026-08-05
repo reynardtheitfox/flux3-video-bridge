@@ -41,6 +41,16 @@ def test_settings_reject_non_positive_lifecycle_controls(tmp_path) -> None:
         Settings(tmp_path, "p" * 24, "k" * 24, max_queued_jobs=0)
 
 
+def test_settings_require_paired_image_tool_configuration(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="configured together"):
+        Settings(
+            tmp_path,
+            "p" * 24,
+            "k" * 24,
+            image_tool_url="http://192.168.8.218:8646",
+        )
+
+
 class FakeUpstream:
     def __init__(self) -> None:
         self.submitted: list[tuple[object, bytes | None, str | None]] = []
@@ -68,6 +78,25 @@ class FailingUpstream:
             "Nous-managed FAL submission failed (HTTP 400)",
             code="MANAGED_FAL_SUBMIT_HTTP_400",
         )
+
+
+class FakeImageUpstream:
+    def __init__(self) -> None:
+        self.submitted: list[object] = []
+
+    async def generate_to(
+        self,
+        request: object,
+        destination: Path,
+        max_bytes: int,
+        *,
+        idempotency_key: str,
+    ) -> str:
+        assert idempotency_key
+        assert max_bytes >= len(PNG)
+        self.submitted.append(request)
+        await anyio.Path(destination).write_bytes(PNG)
+        return "png"
 
 
 class ChunkedBody(httpx.AsyncByteStream):
@@ -152,6 +181,88 @@ async def test_comfyui_image_to_video_lifecycle(client) -> None:
     assert video.content == MP4
     assert upstream.submitted[0][1] == PNG
     assert upstream.submitted[0][2] == "image/png"
+
+
+@pytest.mark.asyncio
+async def test_comfyui_image_generation_lifecycle_uses_hermes_tool(tmp_path: Path) -> None:
+    settings = Settings(
+        data_dir=tmp_path,
+        url_prefix="image-prefix",
+        api_key="image-api-key",
+        poll_interval_seconds=0.01,
+        retention_hours=48,
+        max_queued_jobs=3,
+    )
+    image_upstream = FakeImageUpstream()
+    app = create_app(
+        settings=settings,
+        upstream=FakeUpstream(),
+        image_upstream=image_upstream,
+    )
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://bridge"
+        ) as session:
+            queued = await session.post(
+                "/image-prefix/prompt",
+                json={
+                    "prompt": {
+                        "image": {
+                            "class_type": "HermesImageGenerate",
+                            "inputs": {
+                                "prompt": "A red fox reading beside a fireplace",
+                                "width": 1024,
+                                "height": 1024,
+                            },
+                        }
+                    }
+                },
+            )
+            assert queued.status_code == 200
+            job_id = queued.json()["prompt_id"]
+
+            history = None
+            for _ in range(100):
+                history = (await session.get(f"/image-prefix/history/{job_id}")).json()[job_id]
+                if history["status"]["completed"]:
+                    break
+                await asyncio.sleep(0.01)
+
+            assert history is not None
+            assert history["status"]["status_str"] == "success"
+            output = history["outputs"]["hermes_image"]["images"][0]
+            image = await session.get(
+                "/image-prefix/view",
+                params={"filename": output["filename"], "subfolder": "", "type": "output"},
+            )
+
+    assert image.status_code == 200
+    assert image.headers["content-type"].startswith("image/png")
+    assert image.content == PNG
+    assert len(image_upstream.submitted) == 1
+    request = image_upstream.submitted[0]
+    assert request.prompt == "A red fox reading beside a fireplace"
+    assert request.aspect_ratio == "square"
+
+
+@pytest.mark.asyncio
+async def test_comfyui_image_generation_fails_immediately_when_not_configured(client) -> None:
+    session, _upstream, _settings = client
+
+    response = await session.post(
+        "/fox-secret/prompt",
+        json={
+            "prompt": {
+                "image": {
+                    "class_type": "HermesImageGenerate",
+                    "inputs": {"prompt": "not queued", "aspect_ratio": "square"},
+                }
+            }
+        },
+    )
+
+    assert response.status_code == 503
+    assert response.json()["detail"] == "Hermes image generation is not configured"
 
 
 @pytest.mark.asyncio
@@ -758,6 +869,35 @@ async def test_submitting_status_maps_to_in_progress(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_openrouter_video_content_rejects_completed_image_job(tmp_path: Path) -> None:
+    settings = Settings(
+        data_dir=tmp_path,
+        url_prefix="protocol-prefix",
+        api_key="protocol-key",
+        poll_interval_seconds=0.001,
+    )
+    store = JobStore(tmp_path)
+    job_id = store.create(
+        {"kind": "image", "prompt": "image only", "aspect_ratio": "square"}
+    )
+    filename = f"{job_id}.png"
+    (store.result_dir / filename).write_bytes(PNG)
+    store.update(job_id, status="completed", result_filename=filename)
+    app = create_app(settings=settings, upstream=FakeUpstream(), image_upstream=FakeImageUpstream())
+
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://bridge"
+        ) as session:
+            response = await session.get(
+                f"/v1/videos/{job_id}/content",
+                headers={"Authorization": "Bearer protocol-key"},
+            )
+
+    assert response.status_code == 404
+
+
+@pytest.mark.asyncio
 async def test_restart_does_not_resubmit_unknown_submission(tmp_path: Path) -> None:
     settings = Settings(
         data_dir=tmp_path,
@@ -795,6 +935,40 @@ async def test_restart_does_not_resubmit_unknown_submission(tmp_path: Path) -> N
     assert job["status"] == "failed"
     assert "duplicate billing" in job["error"]
     assert upstream.submitted == []
+
+
+@pytest.mark.asyncio
+async def test_restart_does_not_resubmit_unknown_image_generation(tmp_path: Path) -> None:
+    settings = Settings(
+        data_dir=tmp_path,
+        url_prefix="image-restart-prefix",
+        api_key="image-restart-key",
+        poll_interval_seconds=0.001,
+    )
+    store = JobStore(tmp_path)
+    job_id = store.create(
+        {"kind": "image", "prompt": "do not duplicate", "aspect_ratio": "square"}
+    )
+    store.update(job_id, status="submitting")
+    image_upstream = FakeImageUpstream()
+    app = create_app(
+        settings=settings,
+        upstream=FakeUpstream(),
+        image_upstream=image_upstream,
+    )
+
+    restarted = None
+    async with app.router.lifespan_context(app):
+        for _ in range(100):
+            restarted = JobStore(tmp_path).get(job_id)
+            if restarted is not None and restarted["status"] == "failed":
+                break
+            await asyncio.sleep(0.01)
+
+    assert restarted is not None
+    assert restarted["status"] == "failed"
+    assert "not resubmitted" in restarted["error"]
+    assert image_upstream.submitted == []
 
 
 @pytest.mark.asyncio

@@ -1,7 +1,7 @@
 [project]
 name = "flux3-video-bridge"
-version = "0.2.4"
-description = "Authenticated Marinara compatibility bridge for Nous-managed FAL video generation"
+version = "0.3.0"
+description = "Authenticated Marinara media bridge for Hermes-managed image and video generation"
 requires-python = ">=3.12"
 dependencies = [
   "fal-client==0.13.1",
@@ -12,6 +12,7 @@ dependencies = [
   "python-multipart==0.0.32",
   "starlette==1.3.1",
   "uvicorn==0.41.0",
+  "pillow==12.3.0",
 ]
 
 [dependency-groups]

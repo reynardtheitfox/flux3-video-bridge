@@ -22,6 +22,8 @@ from PIL import Image, UnidentifiedImageError
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.config import Settings
+from app.image_upstream import HermesImageClient
+from app.image_workflow import ImageRequest, image_request_from_dict, parse_image_workflow
 from app.store import JobStore
 from app.upstream import NousFalVideoClient, UpstreamError
 from app.workflow import Flux3Request, WorkflowError, parse_flux3_workflow
@@ -187,7 +189,11 @@ async def _read_json_object(request: Request, max_bytes: int = 1_048_576) -> dic
     return payload
 
 
-def create_app(settings: Settings | None = None, upstream: Any | None = None) -> FastAPI:
+def create_app(
+    settings: Settings | None = None,
+    upstream: Any | None = None,
+    image_upstream: Any | None = None,
+) -> FastAPI:
     settings = settings or Settings.from_env()
     openrouter_json_limit = _openrouter_json_limit(settings.max_upload_bytes)
     store = JobStore(settings.data_dir)
@@ -195,22 +201,52 @@ def create_app(settings: Settings | None = None, upstream: Any | None = None) ->
     openrouter_validation_slot = asyncio.Semaphore(1)
     worker_task: asyncio.Task[None] | None = None
     resolved_upstream = upstream
+    resolved_image_upstream = image_upstream
 
     async def process_job(job_id: str) -> None:
         job = store.get(job_id)
         if job is None or job["status"] not in {"pending", "submitting", "in_progress"}:
             return
+        is_image_job = job["request"].get("kind") == "image"
         if job["status"] in {"submitting", "in_progress"}:
             store.update(
                 job_id,
                 status="failed",
                 error=(
-                    "Bridge restarted while managed FAL submission state was unknown; "
+                    "Bridge restarted while upstream generation state was unknown; "
                     "the job was not resubmitted to avoid duplicate billing"
                 ),
             )
             return
         try:
+            if is_image_job:
+                request = image_request_from_dict(job["request"])
+                if resolved_image_upstream is None:
+                    raise WorkflowError("Hermes image generation is not configured")
+                temp = store.result_dir / f"{job_id}.image.tmp"
+                async_temp = anyio.Path(temp)
+                await async_temp.unlink(missing_ok=True)
+                store.update(job_id, status="submitting")
+                try:
+                    await resolved_image_upstream.generate_to(
+                        request,
+                        temp,
+                        settings.max_image_bytes,
+                        idempotency_key=job_id,
+                    )
+                    if not temp.is_file() or temp.stat().st_size > settings.max_image_bytes:
+                        raise RuntimeError("Hermes image result exceeded the configured limit")
+                    image_data = await async_temp.read_bytes()
+                    detected_image = await anyio.to_thread.run_sync(_image_type, image_data)
+                    if detected_image is None:
+                        raise RuntimeError("Hermes image tool returned an unsupported result")
+                    filename = f"{job_id}.{detected_image[0]}"
+                    await async_temp.replace(store.result_dir / filename)
+                finally:
+                    await async_temp.unlink(missing_ok=True)
+                store.update(job_id, status="completed", result_filename=filename)
+                return
+
             request = _request_from_dict(job["request"])
             image: bytes | None = None
             image_mime: str | None = None
@@ -247,7 +283,12 @@ def create_app(settings: Settings | None = None, upstream: Any | None = None) ->
             raise
         except Exception as exc:
             diagnostic_code = exc.code if isinstance(exc, UpstreamError) else type(exc).__name__
-            logger.error("Video job %s failed (%s)", job_id, diagnostic_code)
+            logger.error(
+                "%s job %s failed (%s)",
+                "Image" if is_image_job else "Video",
+                job_id,
+                diagnostic_code,
+            )
             public_error = (
                 str(exc)
                 if isinstance(exc, (UpstreamError, WorkflowError))
@@ -265,11 +306,19 @@ def create_app(settings: Settings | None = None, upstream: Any | None = None) ->
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        nonlocal worker_task, resolved_upstream
+        nonlocal worker_task, resolved_upstream, resolved_image_upstream
         settings.data_dir.mkdir(parents=True, exist_ok=True)
         store.cleanup(time.time() - settings.retention_hours * 3600)
         if resolved_upstream is None:
             resolved_upstream = NousFalVideoClient()
+        if resolved_image_upstream is None and settings.image_tool_url:
+            if settings.image_tool_api_key is None:
+                raise RuntimeError("Hermes image tool API key is unavailable")
+            resolved_image_upstream = HermesImageClient(
+                settings.image_tool_url,
+                settings.image_tool_api_key,
+                timeout_seconds=settings.image_tool_timeout_seconds,
+            )
         worker_task = asyncio.create_task(worker(), name="flux3-video-worker")
         for active_id in store.active_ids():
             queue.put_nowait(active_id)
@@ -279,8 +328,8 @@ def create_app(settings: Settings | None = None, upstream: Any | None = None) ->
             await asyncio.gather(worker_task, return_exceptions=True)
 
     app = FastAPI(
-        title="Nous Managed Video Bridge",
-        version="0.2.4",
+        title="Hermes Managed Media Bridge",
+        version="0.3.0",
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
@@ -304,12 +353,22 @@ def create_app(settings: Settings | None = None, upstream: Any | None = None) ->
         queue.put_nowait(job_id)
         return job_id
 
+    def create_image_job(request: ImageRequest) -> str:
+        if resolved_image_upstream is None:
+            raise HTTPException(status_code=503, detail="Hermes image generation is not configured")
+        if store.active_count() >= settings.max_queued_jobs:
+            raise HTTPException(status_code=429, detail="Generation queue is full")
+        job_id = store.create(dataclasses.asdict(request))
+        queue.put_nowait(job_id)
+        return job_id
+
     @app.get("/healthz")
     async def healthz() -> dict[str, object]:
         return {
             "status": "ok",
             "active_jobs": store.active_count(),
             "worker_running": bool(worker_task and not worker_task.done()),
+            "image_generation_configured": resolved_image_upstream is not None,
         }
 
     @app.get(prefix)
@@ -367,12 +426,22 @@ def create_app(settings: Settings | None = None, upstream: Any | None = None) ->
         payload = await _read_json_object(request)
         try:
             workflow = payload.get("prompt")
-            video_request = parse_flux3_workflow(workflow)
+            is_image_workflow = isinstance(workflow, dict) and any(
+                isinstance(node, dict) and node.get("class_type") == "HermesImageGenerate"
+                for node in workflow.values()
+            )
+            if is_image_workflow:
+                image_request = parse_image_workflow(workflow)
+                job_id = create_image_job(image_request)
+            else:
+                video_request = parse_flux3_workflow(workflow)
+                job_id = create_job(video_request, video_request.image_name)
+        except HTTPException:
+            raise
         except WorkflowError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except Exception as exc:
             raise HTTPException(status_code=400, detail="Invalid JSON request") from exc
-        job_id = create_job(video_request, video_request.image_name)
         return {"prompt_id": job_id, "number": 1, "node_errors": {}}
 
     @app.get(f"{prefix}/history/{{job_id}}")
@@ -389,9 +458,11 @@ def create_app(settings: Settings | None = None, upstream: Any | None = None) ->
             outputs: dict[str, object] = {}
         elif job["status"] == "completed":
             status = {"status_str": "success", "completed": True, "messages": []}
-            outputs = {
-                "flux3": {"gifs": [{"filename": job["result_filename"], "subfolder": "", "type": "output"}]}
-            }
+            output_file = {"filename": job["result_filename"], "subfolder": "", "type": "output"}
+            if job["request"].get("kind") == "image":
+                outputs = {"hermes_image": {"images": [output_file]}}
+            else:
+                outputs = {"flux3": {"gifs": [output_file]}}
         else:
             status = {"status_str": "running", "completed": False, "messages": []}
             outputs = {}
@@ -401,12 +472,19 @@ def create_app(settings: Settings | None = None, upstream: Any | None = None) ->
     async def view(filename: str, subfolder: str = "", type: str = "output") -> FileResponse:
         del subfolder, type
         clean = Path(filename).name
-        if clean != filename or not clean.endswith(".mp4"):
+        media_types = {
+            ".mp4": "video/mp4",
+            ".png": "image/png",
+            ".jpg": "image/jpeg",
+            ".webp": "image/webp",
+        }
+        media_type = media_types.get(Path(clean).suffix.lower())
+        if clean != filename or media_type is None:
             raise HTTPException(status_code=400, detail="Invalid filename")
         path = store.result_dir / clean
         if not path.is_file():
-            raise HTTPException(status_code=404, detail="Video not found")
-        return FileResponse(path, media_type="video/mp4", filename=clean)
+            raise HTTPException(status_code=404, detail="Result not found")
+        return FileResponse(path, media_type=media_type, filename=clean)
 
     def require_bearer(authorization: str | None) -> None:
         expected = f"Bearer {settings.api_key}"
@@ -505,7 +583,7 @@ def create_app(settings: Settings | None = None, upstream: Any | None = None) ->
     async def openrouter_status(job_id: str, authorization: str | None = Header(None)) -> JSONResponse:
         require_bearer(authorization)
         job = store.get(job_id)
-        if job is None:
+        if job is None or job["request"].get("kind") == "image":
             raise HTTPException(status_code=404, detail="Job not found")
         status_map = {
             "pending": "pending",
@@ -523,7 +601,12 @@ def create_app(settings: Settings | None = None, upstream: Any | None = None) ->
     async def openrouter_content(job_id: str, authorization: str | None = Header(None)) -> FileResponse:
         require_bearer(authorization)
         job = store.get(job_id)
-        if job is None or job["status"] != "completed" or not job.get("result_filename"):
+        if (
+            job is None
+            or job["request"].get("kind") == "image"
+            or job["status"] != "completed"
+            or not job.get("result_filename")
+        ):
             raise HTTPException(status_code=404, detail="Completed video not found")
         path = store.result_dir / Path(str(job["result_filename"])).name
         return FileResponse(path, media_type="video/mp4", filename=path.name)

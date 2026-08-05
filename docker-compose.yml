@@ -1,6 +1,6 @@
 services:
   flux3-video-bridge:
-    image: ghcr.io/reynardtheitfox/flux3-video-bridge:0.2.4
+    image: ghcr.io/reynardtheitfox/flux3-video-bridge:0.3.0
     container_name: flux3-video-bridge
     restart: unless-stopped
     environment:
@@ -9,7 +9,11 @@ services:
       BRIDGE_MAX_QUEUED_JOBS: "5"
       BRIDGE_POLL_INTERVAL_SECONDS: "5"
       BRIDGE_RETENTION_HOURS: "48"
+      BRIDGE_MAX_IMAGE_BYTES: "26214400"
       BRIDGE_DATA_DIR: /config/bridge
+      IMAGE_TOOL_URL: ${IMAGE_TOOL_URL:-}
+      IMAGE_TOOL_API_KEY: ${IMAGE_TOOL_API_KEY:-}
+      IMAGE_TOOL_TIMEOUT_SECONDS: "600"
       HERMES_HOME: /config/hermes
       HERMES_SHARED_AUTH_DIR: /nous-shared
     volumes:
