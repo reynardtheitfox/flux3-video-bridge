@@ -170,6 +170,48 @@ async def image_client(tmp_path: Path):
 
 
 @pytest.mark.asyncio
+async def test_openai_model_catalog_is_bearer_authenticated_and_side_effect_free(image_client) -> None:
+    session, image_upstream, _settings = image_client
+
+    unauthenticated = await session.get("/v1/models")
+    assert unauthenticated.status_code == 401
+    assert unauthenticated.json() == {"detail": "Invalid bearer token"}
+
+    response = await session.get(
+        "/v1/models",
+        headers={"Authorization": "Bearer image-api-key"},
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "object": "list",
+        "data": [
+            {
+                "id": "gpt-image-2-medium",
+                "object": "model",
+                "created": 0,
+                "owned_by": "hermes-image-tool",
+            }
+        ],
+    }
+    assert image_upstream.submitted == []
+
+
+@pytest.mark.asyncio
+async def test_openai_model_catalog_fails_closed_without_image_generation(client) -> None:
+    session, upstream, _settings = client
+
+    response = await session.get(
+        "/v1/models",
+        headers={"Authorization": "Bearer test-local-key"},
+    )
+
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Hermes image generation is not configured"}
+    assert upstream.submitted == []
+
+
+@pytest.mark.asyncio
 async def test_comfyui_image_to_video_lifecycle(client) -> None:
     session, upstream, _settings = client
 

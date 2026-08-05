@@ -364,7 +364,7 @@ def create_app(
 
     app = FastAPI(
         title="Hermes Managed Media Bridge",
-        version="0.3.1",
+        version="0.3.2",
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
@@ -530,6 +530,23 @@ def create_app(
             raise HTTPException(
                 status_code=401, detail="Invalid bearer token", headers={"WWW-Authenticate": "Bearer"}
             )
+
+    @app.get("/v1/models")
+    async def openai_models(authorization: str | None = Header(None)) -> dict[str, object]:
+        require_bearer(authorization)
+        if resolved_image_upstream is None:
+            raise HTTPException(status_code=503, detail="Hermes image generation is not configured")
+        return {
+            "object": "list",
+            "data": [
+                {
+                    "id": "gpt-image-2-medium",
+                    "object": "model",
+                    "created": 0,
+                    "owned_by": "hermes-image-tool",
+                }
+            ],
+        }
 
     async def _create_openrouter_video(request: Request) -> dict[str, str]:
         payload = await _read_json_object(request, max_bytes=openrouter_json_limit)

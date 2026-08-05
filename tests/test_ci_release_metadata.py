@@ -52,12 +52,14 @@ def test_compose_requires_digest_pin_and_mounts_only_image_tool_ca() -> None:
 
 
 def test_readme_has_composeman_migration_and_rollback_runbook() -> None:
+    project = tomllib.loads(Path("pyproject.toml").read_text())
+    version = project["project"]["version"]
     readme = Path("README.md").read_text()
 
     assert "## ComposeMan migration runbook" in readme
     assert "## ComposeMan rollback runbook" in readme
     assert "Export and securely retain the current ComposeMan YAML and environment" in readme
-    assert "record the exact v0.3.1 `tag@sha256:` coordinate" in readme
+    assert f"record the exact v{version} `tag@sha256:` coordinate" in readme
     assert "Set only `BRIDGE_IMAGE`" in readme
     assert "disable the `image_tool_api` plugin only after no bridge references it" in readme
     assert '"active_jobs":0' in readme
