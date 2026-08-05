@@ -1,0 +1,10 @@
+{
+  "image": {
+    "class_type": "HermesImageGenerate",
+    "inputs": {
+      "prompt": "%prompt%",
+      "width": "%width%",
+      "height": "%height%"
+    }
+  }
+}

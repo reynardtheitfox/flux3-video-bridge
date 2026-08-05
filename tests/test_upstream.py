@@ -108,9 +108,7 @@ def test_managed_submission_uses_fal_queue_and_canonical_uuid_header(monkeypatch
 
     assert result == "https://cdn.example/video.mp4"
     assert captured["vendor"] == "fal-queue"
-    assert captured["headers"] == {
-        "x-idempotency-key": "665edc17-b975-42ca-adbc-a244a13a7135"
-    }
+    assert captured["headers"] == {"x-idempotency-key": "665edc17-b975-42ca-adbc-a244a13a7135"}
 
 
 def test_managed_submission_error_keeps_safe_stage_and_status(monkeypatch) -> None:
@@ -333,9 +331,7 @@ def install_safe_client(monkeypatch, response: StreamResponse, *, safe: bool = T
 
     safety.async_is_safe_url = async_is_safe_url
     safety.redirect_target_from_response = lambda item: item.redirect_url
-    safety.create_ssrf_safe_async_client = lambda **kwargs: StreamClient(
-        response, kwargs.get("event_hooks")
-    )
+    safety.create_ssrf_safe_async_client = lambda **kwargs: StreamClient(response, kwargs.get("event_hooks"))
     tools = types.ModuleType("tools")
     tools.__path__ = []
     monkeypatch.setitem(sys.modules, "tools", tools)

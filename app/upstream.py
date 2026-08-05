@@ -17,7 +17,7 @@ import httpx
 
 from app.workflow import Flux3Request
 
-logger = logging.getLogger("flux3-video-bridge.upstream")
+logger = logging.getLogger("marinara-hermes-media-bridge.upstream")
 PIXVERSE_TEXT_ENDPOINT = "fal-ai/pixverse/v6/text-to-video"
 PIXVERSE_IMAGE_ENDPOINT = "fal-ai/pixverse/v6/image-to-video"
 

@@ -1,7 +1,11 @@
+[build-system]
+requires = ["setuptools>=77,<82"]
+build-backend = "setuptools.build_meta"
+
 [project]
-name = "flux3-video-bridge"
-version = "0.2.4"
-description = "Authenticated Marinara compatibility bridge for Nous-managed FAL video generation"
+name = "marinara-hermes-media-bridge"
+version = "0.3.0"
+description = "Authenticated Marinara media bridge for Hermes-managed image and video generation"
 requires-python = ">=3.12"
 dependencies = [
   "fal-client==0.13.1",
@@ -33,3 +37,7 @@ line-length = 110
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "S", "ASYNC"]
 ignore = ["S101"]
+
+[tool.setuptools.packages.find]
+include = ["app*"]
+exclude = ["plugins*", "tests*"]

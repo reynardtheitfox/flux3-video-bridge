@@ -1,115 +1,245 @@
-# Nous Managed Video Bridge
+# Marinara Hermes Media Bridge
 
-A narrow LAN sidecar that translates Marinara Engine's local ComfyUI video protocol (plus a deliberately small OpenRouter-like `/v1/videos` API) into Hermes Agent's Nous-managed FAL video queue.
+A narrow, authenticated bridge between [Marinara Engine](https://github.com/marinara-engine/marinara) and Hermes Agent's managed media-generation tools.
 
-Release `0.2.4` is pinned to **PixVerse v6**. It does not use the retired FLUX 3 promotional gateway and cannot select premium FAL video families.
+Release `0.3.0` candidate keeps the proven Calls/PixVerse video path from `0.2.4` and adds an OpenAI-compatible text-to-image route backed by Hermes' configured `image_generate` tool.
 
-## Why PixVerse v6
+> **Release status:** `Marinara Hermes Media Bridge` and `marinara-hermes-media-bridge` are the approved public identities. Do not rename GitHub, publish the new GHCR package, deploy `0.3.0`, or configure Marinara image generation until every release gate passes.
 
-PixVerse v6 is Hermes' default cheap-tier FAL family and supports both text-to-video and image-to-video, 1–15 second clips, 360p–1080p output, negative prompts at the provider level, and generated audio. The bridge deliberately narrows that surface to 5–15 seconds, 720p, and Marinara's 16:9/9:16 workflow contract.
+## Capabilities
 
-For recurring furry or other stylized characters, use **image-to-video** with a clean canonical character image. Text-to-video is useful for one-offs and connection testing but is not an identity system.
+| Capability | Public API | Upstream authority | Status |
+|---|---|---|---|
+| Calls video | `POST /v1/videos` plus status/content routes | Nous-managed FAL, PixVerse v6 | Production-proven |
+| Marinara image generation | `POST /v1/images/generations` | Hermes `image_generate` provider | Implemented in unreleased `0.3.0` candidate |
+| Legacy Marinara workflows | Secret-prefixed ComfyUI compatibility routes | Same video/image workers | Migration compatibility |
 
-## Request flow
+The bridge does not run an LLM agent. It validates a narrow media request, persists a fail-closed local job, and invokes only the configured media operation.
+
+## Architecture
 
 ```text
 Marinara Engine
-  -> secret-prefixed LAN ComfyUI compatibility API
-  -> validated persistent local job
-  -> Hermes' PixVerse payload contract
-  -> Nous-managed fal-queue
-  -> bounded SSRF-safe MP4 download
-  -> Marinara history/view response
+  |
+  | HTTPS + BRIDGE_API_KEY
+  v
+https://bridge.s41.co/v1
+  |
+  v
+Nginx Proxy Manager
+  - valid TLS certificate
+  - LAN access list
+  - only /v1 and ACME paths proxied
+  |
+  v
+Marinara Hermes Media Bridge (192.168.8.82:8650)
+  |                                  |
+  | video                            | image
+  v                                  v
+Hermes managed FAL client       HTTPS + dedicated bearer
+  |                                  |
+  v                                  v
+PixVerse v6                    Hermes Image Tool API plugin
+                                      |
+                                      v
+                              configured image_generate backend
 ```
 
-The bridge calls the deterministic video provider directly. It does not invoke an LLM, expose a general Hermes tool runner, or permit arbitrary ComfyUI workflows.
+The image plugin stays inside the Hermes gateway process. Provider selection, OAuth locking and refresh, model defaults, and credential persistence remain owned by Hermes. The bridge receives only a dedicated plugin bearer token and never receives Hermes' provider credentials or OAuth state.
 
-## Security model
+## Authenticated `/v1` API
 
-- LAN-only service; do not publish port `8650`, place it behind Nginx Proxy Manager, or forward it through the router.
-- Secret-prefixed ComfyUI routes and bearer-authenticated `/v1/videos` routes.
-- Exactly one allowlisted workflow node: `HermesVideoGenerate` (legacy `HermesFlux3Video` remains accepted only for migration).
-- Exactly one billable model: `pixverse-v6`.
-- Uploaded PNG/JPEG/WebP files are fully decoded and verified before queueing, with an 8,192-pixel edge limit and a 16-megapixel area limit.
-- Authenticated `/v1/videos` validation is single-flight: overload receives HTTP 429 before a second large body is parsed, and queue-full requests are rejected before body processing.
-- Opening-frame bytes are converted to a Base64 data URI only in worker memory. The URI is not stored in SQLite or logged.
-- Result downloads require HTTPS, use Hermes' redirect-aware SSRF guard, stream to an exclusive temporary file, enforce a hard byte limit, verify MP4 structure, and rename atomically.
-- Hermes' authoritative shared Nous OAuth parent directory is mounted read-only from `.../shared/`. Mounting the parent—not the JSON file alone—ensures Hermes' atomic token replacements remain visible. The bridge permits only `nous_auth.{json,lock}` plus the inert legacy `nous-oauth/` directory, acquires Hermes' shared lock, rejects expired/expiring tokens, and reads the current access token per managed operation; it never refreshes or writes OAuth state.
-- Upstream errors are sanitized. Provider URLs, signed media URLs, raw response bodies, tokens, and request payloads are not logged.
-- A local job ID is supplied as the provider idempotency key.
-- Restart during an ambiguous paid submission fails the job closed and never resubmits it automatically.
-- The container runs as UID:GID `1000:10000`, drops capabilities after initialization, and uses a read-only root filesystem in production.
+### Video
 
-## Marinara Engine configuration
+```text
+POST /v1/videos
+GET  /v1/videos/{job_id}
+GET  /v1/videos/{job_id}/content
+```
 
-For Marinara's built-in video features, use **Video Generation -> ComfyUI**.
+The deployed video API currently accepts only the model ID `pixverse-v6`. Calls' inline PNG/JPEG/WebP `first_frame` becomes the PixVerse opening frame. A duplicated `last_frame` is accepted only when byte-identical to `first_frame`; distinct last frames and remote image URLs fail closed.
 
-- **Base URL:** the full private bridge URL, including the secret prefix
-- **API key:** blank for the prefixed ComfyUI connection
-- **Model:** manually enter `pixverse-v6`
-- **Fetch Models:** do not use it with Marinara v2.4.0; that version rejects LAN video-discovery URLs before sending the request
-- **Workflow:** paste `marinara-workflow.json` as API-format JSON
+### Image
+
+```text
+POST /v1/images/generations
+```
+
+Accepted OpenAI-compatible JSON subset:
 
 ```json
 {
-  "1": {
-    "class_type": "HermesVideoGenerate",
-    "inputs": {
-      "prompt": "%prompt%",
-      "duration_seconds": "%duration_seconds%",
-      "aspect_ratio": "16:9",
-      "resolution": "720p",
-      "generate_audio": true,
-      "image": "%reference_image_name%"
-    }
-  }
+  "model": "gpt-image-2-medium",
+  "prompt": "An anthropomorphic arctic fox beneath the stars",
+  "n": 1,
+  "size": "1536x1024",
+  "output_format": "png"
 }
 ```
 
-Marinara's unresolved literal `%reference_image_name%` is treated as no image for its text-only test request. Any other image name must match a validated upload belonging to that request lifecycle.
+The response uses OpenAI's `b64_json` shape:
 
-### Calls 1.0.9 connection
-
-Calls 1.0.9 bundles an older video dispatcher that does not support Marinara's `comfyui` service identifier. Create a separate **Video Generation -> OpenRouter Video** connection for Calls:
-
-- **Base URL:** `http://192.168.8.82:8650/v1`
-- **API key:** the private `BRIDGE_API_KEY` value; never publish or screenshot it
-- **Model:** `pixverse-v6`
-- **Duration:** 5 seconds
-- **Aspect ratio:** 16:9
-- **Resolution:** 720p
-
-Select this connection in **Generate Clips**. The authenticated `/v1/videos` route accepts Calls' inline PNG/JPEG/WebP `first_frame` and uses it for PixVerse image-to-video. Calls currently duplicates the avatar as `last_frame` to request a loop; the bridge accepts that only when it is byte-for-byte identical to `first_frame`. Distinct last frames and remote frame URLs fail closed.
-
-> **Billing warning:** Marinara's **Test Video** button submits a real provider request. Deployment and health checks do not press it automatically.
-
-## Character workflow
-
-For better furry/anthropomorphic identity continuity:
-
-1. Start with one high-resolution image of the exact character in the intended rendering style and shot framing.
-2. Keep species, markings, muzzle shape, eye color, hairstyle, clothing, and accessories visible and unambiguous.
-3. Ask primarily for motion: body action, facial motion, secondary fur/clothing motion, camera movement, and lighting changes.
-4. Keep the first clip to 5 seconds and use restrained movement while validating identity.
-5. Reuse the same canonical image or a deliberately generated next keyframe across related shots.
-
-Example image-to-video motion prompt:
-
-```text
-The anthropomorphic arctic fox looks toward camera, gives a small confident smile, and gently flicks his black-tipped tail. His messy black hair and gray hoodie move subtly in a soft breeze. Preserve the exact white-and-black fur markings, yellow eyes, rectangular black glasses, body proportions, clothing, and clean stylized 3D character design from the opening frame. Slow cinematic push-in, stable anatomy, natural restrained motion, warm evening rim light.
+```json
+{
+  "created": 1785900000,
+  "data": [{"b64_json": "[BASE64_PNG]"}]
+}
 ```
 
-## Required environment
+Constraints:
+
+- text-to-image only;
+- exactly one image per request;
+- prompt maximum: 20,000 characters;
+- dimensions: 64–8,192 per edge, mapped to Hermes `landscape`, `square`, or `portrait`;
+- output is always validated and returned as PNG;
+- generated image bytes are capped at 20 MiB so the base64 JSON response remains below Marinara's 30 MiB response limit;
+- the request's `model` is a connection label only and cannot override Hermes' configured provider/model;
+- image edits, client-supplied URLs, reference images, transparent output, and non-auto quality overrides are not exposed in `0.3.0`.
+
+## Marinara connections
+
+### Bridge Video — Calls
+
+Create a **Video Generation** connection:
+
+| Field | Value |
+|---|---|
+| Name | `Bridge Video` |
+| Service | `OpenRouter Video` |
+| Base URL | `https://bridge.s41.co/v1` |
+| API key | the private `BRIDGE_API_KEY` value |
+| Model | `pixverse-v6` |
+| Duration | `5 seconds` |
+| Aspect ratio | `16:9` |
+| Resolution | `720p` |
+
+Select this connection in Calls' **Generate Clips** interface.
+
+### Bridge Image
+
+Create a separate **Image Generation** connection:
+
+| Field | Value |
+|---|---|
+| Name | `Bridge Image` |
+| Service/source | `OpenAI` |
+| Base URL | `https://bridge.s41.co/v1` |
+| API key | the same private `BRIDGE_API_KEY` value |
+| Model | `gpt-image-2-medium` |
+
+The model value makes Marinara use its GPT Image request shape. Hermes remains authoritative for the actual image backend and model. Do not enable reference images for this connection: Marinara would call `/v1/images/edits`, which is intentionally unsupported in `0.3.0`.
+
+> Generation buttons create real provider work. Health and release verification use only invalid/no-generation requests unless a person explicitly authorizes a real generation.
+
+## Video model catalog
+
+Hermes' current FAL plugin advertises these IDs:
+
+| Model ID | Tier | Notes |
+|---|---|---|
+| `ltx-2.3` | Cheap | Affordable motion with native audio |
+| `pixverse-v6` | Cheap | Current bridge implementation; flexible 1–15 second provider surface |
+| `veo3.1` | Premium | Cinematic generation and synchronized audio |
+| `seedance-2.0` | Premium | Cinematic motion, audio, and lip-sync |
+| `kling-v3-4k` | Premium | High-resolution output and promising image-to-video fidelity |
+| `happy-horse` | Premium | Alibaba model; least documented in the current integration |
+
+Only `pixverse-v6` is accepted by the bridge in `0.3.0`. Exposing another ID requires model-specific payload mapping, tests, review, and one explicitly authorized real validation job. For furry-character continuity, prefer image-to-video with a canonical opening frame; `kling-v3-4k` and `seedance-2.0` are the first premium candidates to evaluate.
+
+## Legacy ComfyUI compatibility
+
+The bridge retains secret-prefixed ComfyUI-compatible routes for existing Marinara workflows. Only one allowlisted node may appear:
+
+- `HermesVideoGenerate`;
+- legacy `HermesFlux3Video` for migration;
+- `HermesImageGenerate`.
+
+Arbitrary ComfyUI nodes and workflows are rejected. New Calls and image connections should use the authenticated `/v1` API instead.
+
+## Hermes Image Tool API plugin
+
+The companion plugin lives at `plugins/image-tool-api/`. It requires a Hermes host with the generic plugin runtime contracts for `register_platform(..., binds_port=True)` and `cache_image_from_url(..., max_bytes=...)`; older hosts fail plugin enablement closed. Hermes can install it from the repository subdirectory after publication:
+
+```bash
+hermes plugins install \
+  reynardtheitfox/marinara-hermes-media-bridge/plugins/image-tool-api \
+  --enable
+```
+
+Enable the registered platform in the active Hermes profile:
+
+```yaml
+platforms:
+  image_tool_api:
+    enabled: true
+    extra:
+      host: 192.168.8.218
+      port: 8646
+      tls_cert: /opt/data/keys/image-tool/server.crt
+      tls_key: /opt/data/keys/image-tool/server.key
+      allowed_cidrs:
+        - 192.168.8.82/32
+      generation_timeout_seconds: 600
+```
+
+Keep only the dedicated bearer secret in the enabled profile's `.env`:
 
 ```dotenv
-BRIDGE_URL_PREFIX=/use-a-long-random-prefix
-BRIDGE_API_KEY=use-a-separate-long-random-bearer-token
+HERMES_IMAGE_TOOL_API_KEY=use-a-dedicated-high-entropy-bearer-token
+```
+
+Enable the listener in exactly one Hermes profile. Multiplex policy rejects it in secondary profiles before a duplicate bind is attempted. A non-loopback bind fails closed unless a TLS certificate/key and explicit non-universal source CIDR are configured. Keep port `8646` LAN-only, permit only the bridge host (`192.168.8.82/32`), and retain a host firewall as defense in depth. A read-only health check is safe:
+
+```bash
+curl --fail --silent \
+  --cacert /path/to/hermes-image-tool-ca.crt \
+  https://192.168.8.218:8646/healthz
+```
+
+Expected shape:
+
+```json
+{"status":"ok","active":0}
+```
+
+Do not probe `POST /v1/image-generate` for health: it invokes the configured provider.
+
+## Security model
+
+- Direct bridge port `8650` remains LAN-only. Remote access goes through the TLS proxy and its **Sai** LAN access list.
+- NPM exposes only `/v1`; `/healthz`, secret-prefixed compatibility routes, and unrelated paths return `404` externally.
+- All `/v1` routes require the same high-entropy bearer token before request-body parsing.
+- Queue-full requests are rejected before large request bodies are consumed.
+- Opening-frame uploads are fully decoded with PNG/JPEG/WebP signature, edge, area, decompression-warning, and byte limits.
+- Image responses are fully decoded, normalized to PNG off the event loop, and bounded before base64 serialization.
+- The bridge mounts Hermes' shared Nous OAuth directory read-only only for managed video. It never refreshes or writes OAuth state.
+- The image path receives only a dedicated plugin token. The plugin confines provider files beneath `$HERMES_HOME/cache/images/` with descriptor-relative no-follow reads and stable pre/post `fstat` checks.
+- The internal image hop uses certificate-verified HTTPS. The plugin allows only the bridge host's source CIDR; plaintext remote HTTP is rejected.
+- Hermes URL results are materialized with its host-owned SSRF-guarded cache helper under an explicit 20 MiB per-call cap before the plugin reads them. Signed URLs are never returned to the bridge.
+- The plugin admits at most eight HTTP connections, applies a 15-second TLS/header/body read deadline, and rejects cache-root symlink escapes outside the resolved profile.
+- Provider calls have a finite request deadline; capacity remains reserved after a timeout until the already-started call exits, preventing timeout-based concurrency amplification. Shutdown stops admission and waits up to 30 seconds for tracked provider work before closing the listener; already-running Python work cannot be forcibly cancelled safely.
+- Provider responses, signed URLs, prompts, OAuth state, bearer values, and image paths are not logged or returned in errors.
+- A local job ID is supplied as the provider idempotency key.
+- Restart during an ambiguous paid submission fails the job closed and never resubmits it automatically.
+- The container runs as UID:GID `1000:10000`, drops capabilities after initialization, and uses a read-only root filesystem.
+
+## Bridge environment
+
+```dotenv
+BRIDGE_URL_PREFIX=use-a-long-random-legacy-prefix
+BRIDGE_API_KEY=use-a-separate-high-entropy-bearer-token
 BRIDGE_DATA_DIR=/config/bridge
+BRIDGE_MAX_IMAGE_BYTES=20971520
+IMAGE_TOOL_URL=https://192.168.8.218:8646
+IMAGE_TOOL_API_KEY=use-the-plugin-specific-bearer-token
+IMAGE_TOOL_CA_CERT=/run/secrets/hermes-image-tool-ca.crt
+IMAGE_TOOL_TIMEOUT_SECONDS=600
 HERMES_HOME=/config/hermes
 HERMES_SHARED_AUTH_DIR=/nous-shared
 ```
 
-Keep `.env` and deployment Compose files mode `0600`. Do not record real secret values in documentation, source control, screenshots, or support logs.
+Mount the CA certificate read-only at `IMAGE_TOOL_CA_CERT`; never mount the Hermes server private key into the bridge. Keep `.env` and deployment Compose files mode `0600`. Never place real credentials in source control, documentation, screenshots, or support logs.
 
 ## Development
 
@@ -117,30 +247,68 @@ Keep `.env` and deployment Compose files mode `0600`. Do not record real secret 
 uv sync --dev --frozen
 uv run pytest
 uv run ruff check app tests
+uv run ruff format --check app tests
 ```
 
-Tests use fake managed queue handles plus synthetic MP4 and image payloads. They do not submit paid video jobs.
+Tests use fake managed queue handles plus synthetic MP4 and image payloads. They submit no provider jobs.
 
-## Deployment
+The plugin has an independent test project:
 
-The image is published as:
+```bash
+cd plugins/image-tool-api
+uv sync --dev --frozen
+uv run pytest
+uv run ruff check image_tool_api tests
+```
+
+## Release and deployment
+
+The approved v0.3 package coordinate is:
 
 ```text
-ghcr.io/reynardtheitfox/flux3-video-bridge:0.2.4
+ghcr.io/reynardtheitfox/marinara-hermes-media-bridge:0.3.0
 ```
 
-Production is controlled by Mini. Do not give the static-build host production write credentials. Verify the immutable image digest and GitHub release workflow before changing the running Compose image.
+The old GitHub repository URL will redirect after the rename. The deployed v0.2.4 container remains safe at the immutable legacy coordinate `ghcr.io/reynardtheitfox/flux3-video-bridge:0.2.4@sha256:63fd431e4c69d996be02f45d6d6b1161a8ed42bf9bb19e0338ec896e7d3d57d3`. v0.3.0 moves to the new GHCR package only after CI, security review, release publication, and digest verification; set `BRIDGE_IMAGE` to the verified `tag@sha256:digest` coordinate because Compose deliberately has no mutable image default.
 
-Health check:
+The bridge container receives only the CA certificate needed to verify the plugin listener. Set `IMAGE_TOOL_CA_HOST_PATH` to that CA file on the Docker host; never mount the plugin server private key into the bridge container.
+
+Production lifecycle changes are performed through ComposeMan on Mini. Never replace the running digest merely to test whether a build starts.
+
+## ComposeMan migration runbook
+
+Perform these steps in order. Do not create an image or video generation as a deployment probe.
+
+1. **Capture the working baseline.** Export and securely retain the current ComposeMan YAML and environment without pasting secret values into tickets, chat, or logs. Record the deployed v0.2.4 image digest, the NPM proxy/access-list settings, and the existing Marinara Calls video connection. Confirm the current internal health response reports `"status":"ok"`, `"active_jobs":0`, and `"worker_running":true` before mutating anything.
+2. **Prepare Hermes first.** Install the reviewed Hermes runtime contracts and `image_tool_api` plugin, configure its dedicated bearer, certificate/key, `192.168.8.82/32` source allowlist, and host firewall rule, then restart Hermes through its normal service supervisor. Verify the certificate-authenticated plugin health endpoint returns `{"status":"ok","active":0}`. Do not call its generation endpoint.
+3. **Pin the release.** Publish v0.3.0, verify the registry manifest digest, and record the exact v0.3.0 `tag@sha256:` coordinate. Do not deploy a tag without its digest.
+4. **Apply only through ComposeMan.** Set `BRIDGE_IMAGE` to that exact coordinate, add `IMAGE_TOOL_URL`, `IMAGE_TOOL_API_KEY`, `IMAGE_TOOL_CA_CERT`, and `IMAGE_TOOL_CA_HOST_PATH`, preserve the existing video/OAuth settings, and apply the saved stack through ComposeMan. Do not use generic Docker lifecycle controls.
+5. **Validate without generation.** Require the internal bridge health response shown below, plugin health `{"status":"ok","active":0}`, external `/healthz` HTTP 404, unauthenticated `/v1/images/generations` HTTP 401, and an authenticated malformed image request HTTP 400. Confirm bridge `active_jobs` and plugin `active` remain zero before and after these probes.
+6. **Configure Marinara last.** Preserve the existing Calls video connection unchanged. Add the separate image connection only after every check above passes. Do not submit a real image until explicit approval is given for that one provider job.
+
+Migration fails closed if either service is non-idle, TLS verification fails, the source allowlist is broader than intended, the deployed image is not the recorded digest, public route behavior differs, malformed requests change activity counters, or Calls video configuration changed. Restore the captured baseline rather than improvising on production.
+
+## ComposeMan rollback runbook
+
+1. **Stop new image submissions.** Disable or remove the Marinara image connection first. Leave the existing Calls video connection intact.
+2. **Drain before replacement.** Verify the bridge reports `"active_jobs":0` and the plugin reports `"active":0`. If either is nonzero, stop the rollback and investigate rather than terminating or resubmitting work.
+3. **Preserve evidence.** Export and securely retain the current v0.3.0 ComposeMan YAML/environment, record its exact digest, and capture sanitized health/error output without bearer values, prompts, provider payloads, signed URLs, or OAuth data.
+4. **Restore the immutable baseline through ComposeMan.** Restore the previously exported v0.2.4 stack configuration and set its image exactly to `ghcr.io/reynardtheitfox/flux3-video-bridge:0.2.4@sha256:63fd431e4c69d996be02f45d6d6b1161a8ed42bf9bb19e0338ec896e7d3d57d3`. The restored configuration must remove the `IMAGE_TOOL_*` variables and image-tool CA mount while preserving the legacy video bearer, OAuth read-only mount, data path, static IP, and NPM upstream. Apply only through ComposeMan.
+5. **Detach the unused listener.** Disable the `image_tool_api` plugin only after the bridge no longer references it. The generic Hermes runtime-contract changes may remain installed; they are backward-compatible and do not create a listener by themselves.
+6. **Validate without generation.** Confirm ComposeMan reports the exact legacy digest, internal `/healthz` returns `{"status":"ok","active_jobs":0,"worker_running":true}`, external `/healthz` remains HTTP 404, unauthenticated `/v1/videos` remains HTTP 401, and the Marinara image connection remains absent/disabled. Do not generate a video or image to test rollback.
+
+Rollback succeeds only when the immutable v0.2.4 digest is running, its non-generating health and public-boundary checks pass, Calls video configuration is unchanged, and no image route is configured in Marinara. Rollback fails closed if the digest differs, a service is non-idle, internal health is unhealthy, public route behavior changes, the image connection remains enabled, or restoring the old stack would require deleting/retrying any existing job.
+
+Internal bridge health check:
 
 ```bash
 curl --fail --silent http://192.168.8.82:8650/healthz
 ```
 
-Expected shape:
+Expected shape when the image plugin is configured:
 
 ```json
-{"status":"ok","active_jobs":0,"worker_running":true}
+{"status":"ok","active_jobs":0,"worker_running":true,"image_generation_configured":true}
 ```
 
-A healthy response verifies the local service only; it does not submit a provider request or prove a paid generation completed.
+A healthy response verifies only local readiness. It does not prove a paid generation completed.
