@@ -8,6 +8,7 @@ RUN uv pip install --python /opt/hermes/.venv/bin/python \
     fal-client==0.13.1 \
     fastapi==0.141.1 \
     httpx==0.28.1 \
+    pillow==12.3.0 \
     python-multipart==0.0.32 \
     starlette==1.3.1 \
     uvicorn==0.41.0

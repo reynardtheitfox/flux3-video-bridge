@@ -16,3 +16,11 @@ def test_readme_release_and_image_tag_match_project_version() -> None:
 
     assert f"Release `{version}`" in readme
     assert f"ghcr.io/reynardtheitfox/flux3-video-bridge:{version}" in readme
+
+
+def test_container_runtime_installs_every_project_dependency() -> None:
+    project = tomllib.loads(Path("pyproject.toml").read_text())
+    dockerfile = Path("Dockerfile").read_text()
+
+    for dependency in project["project"]["dependencies"]:
+        assert dependency in dockerfile

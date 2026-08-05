@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import struct
+import zlib
 from pathlib import Path
 
 import anyio
@@ -14,7 +16,22 @@ from app.store import JobStore
 from app.upstream import UpstreamError
 
 MP4 = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 128
-PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
+
+
+def _png_chunk(kind: bytes, data: bytes) -> bytes:
+    checksum = zlib.crc32(kind + data) & 0xFFFFFFFF
+    return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", checksum)
+
+
+def _valid_png(*, width: int = 1, height: int = 1, ancillary_bytes: int = 0) -> bytes:
+    signature = b"\x89PNG\r\n\x1a\n"
+    ihdr = _png_chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+    text = _png_chunk(b"tEXt", b"note\x00" + b"x" * ancillary_bytes) if ancillary_bytes else b""
+    idat = _png_chunk(b"IDAT", zlib.compress(b"\x00\x00\x00\x00"))
+    return signature + ihdr + text + idat + _png_chunk(b"IEND", b"")
+
+
+PNG = _valid_png()
 
 
 def test_settings_reject_non_positive_lifecycle_controls(tmp_path) -> None:
@@ -279,6 +296,76 @@ async def test_openrouter_routes_require_bearer(client) -> None:
 
 
 @pytest.mark.asyncio
+async def test_openrouter_limits_concurrent_authenticated_request_parsing(client) -> None:
+    session, _upstream, _settings = client
+    first_started = asyncio.Event()
+    release_first = asyncio.Event()
+
+    async def delayed_body():
+        first_started.set()
+        await release_first.wait()
+        yield b'{"model":"pixverse-v6","prompt":"first","duration":5}'
+
+    first_task = asyncio.create_task(
+        session.post(
+            "/v1/videos",
+            content=delayed_body(),
+            headers={
+                "Authorization": "Bearer test-local-key",
+                "Content-Type": "application/json",
+            },
+        )
+    )
+    await asyncio.wait_for(first_started.wait(), timeout=1)
+    second = await session.post(
+        "/v1/videos",
+        json={"model": "pixverse-v6", "prompt": "second", "duration": 5},
+        headers={"Authorization": "Bearer test-local-key"},
+    )
+    release_first.set()
+    first = await first_task
+
+    assert first.status_code == 200
+    assert second.status_code == 429
+    assert second.json()["detail"] == "Another video request is being validated"
+
+
+@pytest.mark.asyncio
+async def test_openrouter_rejects_full_queue_before_reading_body(tmp_path: Path) -> None:
+    settings = Settings(
+        data_dir=tmp_path,
+        url_prefix="queue-prefix",
+        api_key="queue-key",
+        max_queued_jobs=1,
+    )
+    store = JobStore(tmp_path)
+    store.create({"prompt": "already queued"})
+    body_consumed = False
+
+    async def body_that_must_not_be_read():
+        nonlocal body_consumed
+        body_consumed = True
+        yield b'{"model":"pixverse-v6","prompt":"must not parse","duration":5}'
+
+    app = create_app(settings=settings, upstream=FakeUpstream())
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://bridge"
+    ) as session:
+        response = await session.post(
+            "/v1/videos",
+            content=body_that_must_not_be_read(),
+            headers={
+                "Authorization": "Bearer queue-key",
+                "Content-Type": "application/json",
+            },
+        )
+
+    assert response.status_code == 429
+    assert response.json()["detail"] == "Video queue is full"
+    assert body_consumed is False
+
+
+@pytest.mark.asyncio
 async def test_openrouter_calls_frames_queue_image_to_video(client) -> None:
     session, upstream, _settings = client
     image_url = f"data:image/png;base64,{base64.b64encode(PNG).decode('ascii')}"
@@ -319,6 +406,77 @@ async def test_openrouter_calls_frames_queue_image_to_video(client) -> None:
     assert request.mode == "image_to_video"
     assert image == PNG
     assert image_mime == "image/png"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("declared_mime", "malformed"),
+    [
+        ("image/png", b"\x89PNG\r\n\x1a\n" + b"\x00" * 64),
+        ("image/jpeg", b"\xff\xd8\xff" + b"\x00" * 64),
+        ("image/webp", b"RIFF" + b"\x00" * 4 + b"WEBP" + b"\x00" * 64),
+    ],
+)
+async def test_openrouter_rejects_signature_only_frame_images(
+    client, declared_mime: str, malformed: bytes
+) -> None:
+    session, upstream, _settings = client
+    image_url = f"data:{declared_mime};base64,{base64.b64encode(malformed).decode('ascii')}"
+
+    response = await session.post(
+        "/v1/videos",
+        json={
+            "model": "pixverse-v6",
+            "prompt": "This must not reach the provider",
+            "duration": 5,
+            "frame_images": [
+                {
+                    "type": "image_url",
+                    "image_url": {"url": image_url},
+                    "frame_type": "first_frame",
+                }
+            ],
+        },
+        headers={"Authorization": "Bearer test-local-key"},
+    )
+
+    assert response.status_code == 400
+    assert response.json()["detail"] == "Frame image is malformed or unsafe"
+    assert upstream.submitted == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "unsafe_png",
+    [
+        _valid_png(width=8_193, height=1),
+        _valid_png(width=4_097, height=4_097),
+    ],
+)
+async def test_openrouter_rejects_unsafe_frame_dimensions(client, unsafe_png: bytes) -> None:
+    session, upstream, _settings = client
+    image_url = f"data:image/png;base64,{base64.b64encode(unsafe_png).decode('ascii')}"
+
+    response = await session.post(
+        "/v1/videos",
+        json={
+            "model": "pixverse-v6",
+            "prompt": "This must not reach the provider",
+            "duration": 5,
+            "frame_images": [
+                {
+                    "type": "image_url",
+                    "image_url": {"url": image_url},
+                    "frame_type": "first_frame",
+                }
+            ],
+        },
+        headers={"Authorization": "Bearer test-local-key"},
+    )
+
+    assert response.status_code == 400
+    assert response.json()["detail"] == "Frame image is malformed or unsafe"
+    assert upstream.submitted == []
 
 
 @pytest.mark.asyncio
@@ -403,7 +561,7 @@ async def test_openrouter_accepts_encoded_frame_over_one_mebibyte(tmp_path: Path
     )
     upstream = FakeUpstream()
     app = create_app(settings=settings, upstream=upstream)
-    large_png = PNG[:8] + b"\x00" * 1_100_000
+    large_png = _valid_png(ancillary_bytes=1_100_000)
     image_url = f"data:image/png;base64,{base64.b64encode(large_png).decode('ascii')}"
 
     async with app.router.lifespan_context(app):

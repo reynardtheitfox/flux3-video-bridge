@@ -30,7 +30,8 @@ The bridge calls the deterministic video provider directly. It does not invoke a
 - Secret-prefixed ComfyUI routes and bearer-authenticated `/v1/videos` routes.
 - Exactly one allowlisted workflow node: `HermesVideoGenerate` (legacy `HermesFlux3Video` remains accepted only for migration).
 - Exactly one billable model: `pixverse-v6`.
-- Uploaded PNG/JPEG/WebP files are validated and bounded before queueing.
+- Uploaded PNG/JPEG/WebP files are fully decoded and verified before queueing, with an 8,192-pixel edge limit and a 16-megapixel area limit.
+- Authenticated `/v1/videos` validation is single-flight: overload receives HTTP 429 before a second large body is parsed, and queue-full requests are rejected before body processing.
 - Opening-frame bytes are converted to a Base64 data URI only in worker memory. The URI is not stored in SQLite or logged.
 - Result downloads require HTTPS, use Hermes' redirect-aware SSRF guard, stream to an exclusive temporary file, enforce a hard byte limit, verify MP4 structure, and rename atomically.
 - Hermes' authoritative shared Nous OAuth parent directory is mounted read-only from `.../shared/`. Mounting the parent—not the JSON file alone—ensures Hermes' atomic token replacements remain visible. The bridge permits only `nous_auth.{json,lock}` plus the inert legacy `nous-oauth/` directory, acquires Hermes' shared lock, rejects expired/expiring tokens, and reads the current access token per managed operation; it never refreshes or writes OAuth state.
@@ -118,7 +119,7 @@ uv run pytest
 uv run ruff check app tests
 ```
 
-Tests use fake managed queue handles and synthetic MP4 payloads. They do not submit paid video jobs.
+Tests use fake managed queue handles plus synthetic MP4 and image payloads. They do not submit paid video jobs.
 
 ## Deployment
 

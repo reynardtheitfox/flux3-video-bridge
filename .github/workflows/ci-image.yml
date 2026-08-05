@@ -54,7 +54,7 @@ jobs:
             --entrypoint /command/s6-setuidgid flux3-video-bridge:ci \
             hermes sh -c 'test ! -w /opt/data'
           docker run --rm --entrypoint /opt/hermes/.venv/bin/python flux3-video-bridge:ci -c \
-            "from importlib.metadata import version; expected={'anyio':'4.12.1','fal-client':'0.13.1','fastapi':'0.141.1','httpx':'0.28.1','python-multipart':'0.0.32','starlette':'1.3.1','uvicorn':'0.41.0'}; assert all(version(k)==v for k,v in expected.items()); from tools.fal_common import _ManagedFalSyncClient; from tools.managed_tool_gateway import build_vendor_gateway_url; from tools.url_safety import create_ssrf_safe_async_client"
+            "from importlib.metadata import version; expected={'anyio':'4.12.1','fal-client':'0.13.1','fastapi':'0.141.1','httpx':'0.28.1','pillow':'12.3.0','python-multipart':'0.0.32','starlette':'1.3.1','uvicorn':'0.41.0'}; assert all(version(k)==v for k,v in expected.items()); from tools.fal_common import _ManagedFalSyncClient; from tools.managed_tool_gateway import build_vendor_gateway_url; from tools.url_safety import create_ssrf_safe_async_client"
       - uses: docker/login-action@v3
         if: github.event_name != 'pull_request'
         with:
