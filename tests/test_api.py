@@ -674,8 +674,14 @@ async def test_marinara_comfyui_discovery_is_narrow(client) -> None:
     assert stats.json()["system"]["os"] == "linux"
 
     expected = {
-        "CheckpointLoaderSimple": ("ckpt_name", ["pixverse-v6"]),
-        "UNETLoader": ("unet_name", ["pixverse-v6"]),
+        "CheckpointLoaderSimple": (
+            "ckpt_name",
+            ["ltx-2.3", "pixverse-v6", "veo3.1", "seedance-2.0", "kling-v3-4k", "happy-horse"],
+        ),
+        "UNETLoader": (
+            "unet_name",
+            ["ltx-2.3", "pixverse-v6", "veo3.1", "seedance-2.0", "kling-v3-4k", "happy-horse"],
+        ),
         "LoraLoader": ("lora_name", []),
     }
     for node_name, (input_name, choices) in expected.items():
@@ -692,7 +698,7 @@ async def test_marinara_comfyui_discovery_is_narrow(client) -> None:
 
 @pytest.mark.asyncio
 async def test_openrouter_routes_require_bearer(client) -> None:
-    session, _upstream, _settings = client
+    session, upstream, _settings = client
     request = {"model": "pixverse-v6", "prompt": "A fox walks", "duration": 5}
 
     assert (await session.post("/v1/videos", json=request)).status_code == 401
@@ -704,13 +710,25 @@ async def test_openrouter_routes_require_bearer(client) -> None:
     assert accepted.status_code == 200
     assert accepted.json()["id"]
 
+    selected = await session.post(
+        "/v1/videos",
+        json={**request, "model": "kling-v3-4k"},
+        headers={"Authorization": "Bearer test-local-key"},
+    )
+    assert selected.status_code == 200
+    for _ in range(100):
+        if len(upstream.submitted) >= 2:
+            break
+        await asyncio.sleep(0.01)
+    assert any(getattr(submission[0], "model", None) == "kling-v3-4k" for submission in upstream.submitted)
+
     unsupported = await session.post(
         "/v1/videos",
         json={**request, "model": "premium-model"},
         headers={"Authorization": "Bearer test-local-key"},
     )
     assert unsupported.status_code == 400
-    assert unsupported.json()["detail"] == "model must be pixverse-v6"
+    assert unsupported.json()["detail"] == "unsupported video model: premium-model"
 
 
 @pytest.mark.asyncio

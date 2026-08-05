@@ -16,6 +16,98 @@ from app.upstream import (
 from app.workflow import Flux3Request
 
 
+@pytest.mark.parametrize(
+    ("model", "has_image", "expected_endpoint", "expected_payload"),
+    [
+        (
+            "ltx-2.3",
+            False,
+            "fal-ai/ltx-2.3-22b/text-to-video",
+            {"prompt": "A red fox", "generate_audio": True},
+        ),
+        (
+            "pixverse-v6",
+            False,
+            "fal-ai/pixverse/v6/text-to-video",
+            {
+                "prompt": "A red fox",
+                "aspect_ratio": "16:9",
+                "resolution": "720p",
+                "duration": "5",
+                "generate_audio": True,
+            },
+        ),
+        (
+            "veo3.1",
+            False,
+            "fal-ai/veo3.1",
+            {
+                "prompt": "A red fox",
+                "aspect_ratio": "16:9",
+                "resolution": "720p",
+                "duration": "4s",
+                "generate_audio": True,
+            },
+        ),
+        (
+            "seedance-2.0",
+            False,
+            "bytedance/seedance-2.0/text-to-video",
+            {
+                "prompt": "A red fox",
+                "aspect_ratio": "16:9",
+                "resolution": "720p",
+                "duration": "5",
+                "generate_audio": True,
+            },
+        ),
+        (
+            "kling-v3-4k",
+            True,
+            "fal-ai/kling-video/v3/4k/image-to-video",
+            {
+                "prompt": "A red fox",
+                "start_image_url": "data:image/png;base64,ZnJhbWU=",
+                "aspect_ratio": "16:9",
+                "duration": "5",
+                "generate_audio": True,
+            },
+        ),
+        (
+            "happy-horse",
+            True,
+            "alibaba/happy-horse/image-to-video",
+            {"prompt": "A red fox", "image_url": "data:image/png;base64,ZnJhbWU="},
+        ),
+    ],
+)
+def test_builds_model_specific_managed_fal_request(
+    model: str,
+    has_image: bool,
+    expected_endpoint: str,
+    expected_payload: dict[str, object],
+) -> None:
+    request = Flux3Request(
+        prompt="A red fox",
+        duration=5,
+        aspect_ratio="16:9",
+        resolution="720p",
+        generate_audio=True,
+        grounding=False,
+        image_name="opening.png" if has_image else None,
+        model=model,
+    )
+
+    endpoint, payload = NousFalVideoClient._build_request(
+        request,
+        b"frame" if has_image else None,
+        "image/png" if has_image else None,
+    )
+
+    assert endpoint == expected_endpoint
+    assert payload == expected_payload
+
+
 def test_shared_auth_allowlist_is_enforced(monkeypatch, tmp_path) -> None:
     shared = tmp_path / "shared"
     shared.mkdir()

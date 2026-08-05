@@ -3,6 +3,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+from .video_models import DEFAULT_VIDEO_MODEL, VIDEO_FAMILIES
+
 
 class WorkflowError(ValueError):
     """The submitted workflow is not a valid bridge workflow."""
@@ -17,6 +19,7 @@ class Flux3Request:
     generate_audio: bool
     grounding: bool
     image_name: str | None
+    model: str = DEFAULT_VIDEO_MODEL
 
     @property
     def mode(self) -> str:
@@ -78,6 +81,13 @@ def parse_flux3_workflow(workflow: object) -> Flux3Request:
     if not isinstance(generate_audio, bool) or not isinstance(grounding, bool):
         raise WorkflowError("generate_audio and grounding must be booleans")
 
+    model = inputs.get("model", DEFAULT_VIDEO_MODEL)
+    if not isinstance(model, str) or not model.strip() or len(model) > 200:
+        raise WorkflowError("video model must be a non-empty string of at most 200 characters")
+    model = model.strip()
+    if model not in VIDEO_FAMILIES:
+        raise WorkflowError(f"unsupported video model: {model}")
+
     return Flux3Request(
         prompt=prompt.strip(),
         duration=duration,
@@ -86,4 +96,5 @@ def parse_flux3_workflow(workflow: object) -> Flux3Request:
         generate_audio=generate_audio,
         grounding=grounding,
         image_name=image_name.strip() if isinstance(image_name, str) else None,
+        model=model,
     )

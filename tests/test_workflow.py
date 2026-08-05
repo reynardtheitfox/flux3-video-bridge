@@ -4,6 +4,15 @@ import pytest
 
 from app.workflow import WorkflowError, parse_flux3_workflow
 
+SUPPORTED_MODELS = (
+    "ltx-2.3",
+    "pixverse-v6",
+    "veo3.1",
+    "seedance-2.0",
+    "kling-v3-4k",
+    "happy-horse",
+)
+
 
 def test_parses_marinara_flux3_video_node() -> None:
     workflow = {
@@ -44,6 +53,37 @@ def test_parses_new_generic_video_node() -> None:
     )
 
     assert request.prompt == "A white fox waves"
+    assert request.model == "pixverse-v6"
+
+
+@pytest.mark.parametrize("model", SUPPORTED_MODELS)
+def test_parses_each_supported_video_model(model: str) -> None:
+    request = parse_flux3_workflow(
+        {
+            "1": {
+                "class_type": "HermesVideoGenerate",
+                "inputs": {"prompt": "A white fox waves", "duration_seconds": 5, "model": model},
+            }
+        }
+    )
+
+    assert request.model == model
+
+
+def test_rejects_unknown_video_model_before_queueing() -> None:
+    with pytest.raises(WorkflowError, match="unsupported video model"):
+        parse_flux3_workflow(
+            {
+                "1": {
+                    "class_type": "HermesVideoGenerate",
+                    "inputs": {
+                        "prompt": "A white fox waves",
+                        "duration_seconds": 5,
+                        "model": "not-a-real-model",
+                    },
+                }
+            }
+        )
 
 
 def test_accepts_marinara_integer_duration_placeholder_string() -> None:

@@ -33,11 +33,13 @@ def test_v03_artifacts_use_expanded_project_identity() -> None:
 
 
 def test_compose_requires_digest_pin_and_mounts_only_image_tool_ca() -> None:
+    project = tomllib.loads(Path("pyproject.toml").read_text())
+    version = project["project"]["version"]
     compose = Path("docker-compose.yml").read_text()
     example = Path(".env.example").read_text()
     readme = Path("README.md").read_text()
 
-    assert "BRIDGE_IMAGE=ghcr.io/reynardtheitfox/marinara-hermes-media-bridge:0.3.0@sha256:" in example
+    assert f"BRIDGE_IMAGE=ghcr.io/reynardtheitfox/marinara-hermes-media-bridge:{version}@sha256:" in example
     assert "REPLACE_WITH_VERIFIED_RELEASE_DIGEST" in example
     assert "IMAGE_TOOL_CA_HOST_PATH=" in example
     assert "${IMAGE_TOOL_CA_HOST_PATH:?" in compose
@@ -55,9 +57,9 @@ def test_readme_has_composeman_migration_and_rollback_runbook() -> None:
     assert "## ComposeMan migration runbook" in readme
     assert "## ComposeMan rollback runbook" in readme
     assert "Export and securely retain the current ComposeMan YAML and environment" in readme
-    assert "record the exact v0.3.0 `tag@sha256:` coordinate" in readme
-    assert "Disable or remove the Marinara image connection first" in readme
-    assert "Disable the `image_tool_api` plugin only after the bridge no longer references it" in readme
+    assert "record the exact v0.3.1 `tag@sha256:` coordinate" in readme
+    assert "Set only `BRIDGE_IMAGE`" in readme
+    assert "disable the `image_tool_api` plugin only after no bridge references it" in readme
     assert '"active_jobs":0' in readme
     assert "Rollback succeeds only when" in readme
     assert "Rollback fails closed" in readme

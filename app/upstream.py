@@ -15,11 +15,10 @@ from typing import Any
 import anyio
 import httpx
 
+from app.video_models import build_video_request
 from app.workflow import Flux3Request
 
 logger = logging.getLogger("marinara-hermes-media-bridge.upstream")
-PIXVERSE_TEXT_ENDPOINT = "fal-ai/pixverse/v6/text-to-video"
-PIXVERSE_IMAGE_ENDPOINT = "fal-ai/pixverse/v6/image-to-video"
 
 
 class UpstreamError(RuntimeError):
@@ -102,22 +101,17 @@ class NousFalVideoClient:
             raise UpstreamError("Opening-frame bytes and media type must be supplied together")
 
         image_url = None
-        endpoint = PIXVERSE_TEXT_ENDPOINT
         if image is not None and image_mime is not None:
             image_url = NousFalVideoClient._data_uri(image, image_mime)
-            endpoint = PIXVERSE_IMAGE_ENDPOINT
-
-        payload: dict[str, Any] = {
-            "prompt": request.prompt,
-            "resolution": request.resolution,
-            "duration": str(request.duration),
-            "generate_audio": request.generate_audio,
-        }
-        if image_url is not None:
-            payload["image_url"] = image_url
-        else:
-            payload["aspect_ratio"] = request.aspect_ratio
-        return endpoint, payload
+        return build_video_request(
+            request.model,
+            prompt=request.prompt,
+            image_url=image_url,
+            duration=request.duration,
+            aspect_ratio=request.aspect_ratio,
+            resolution=request.resolution,
+            generate_audio=request.generate_audio,
+        )
 
     @staticmethod
     def _run_managed_generation(

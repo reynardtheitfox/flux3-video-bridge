@@ -31,6 +31,7 @@ from app.image_workflow import (
 )
 from app.store import JobStore
 from app.upstream import NousFalVideoClient, UpstreamError
+from app.video_models import DEFAULT_VIDEO_MODEL, SUPPORTED_VIDEO_MODELS
 from app.workflow import Flux3Request, WorkflowError, parse_flux3_workflow
 
 logger = logging.getLogger("marinara-hermes-media-bridge")
@@ -363,7 +364,7 @@ def create_app(
 
     app = FastAPI(
         title="Hermes Managed Media Bridge",
-        version="0.3.0",
+        version="0.3.1",
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
@@ -432,11 +433,11 @@ def create_app(
 
     @app.get(f"{prefix}/object_info/CheckpointLoaderSimple")
     async def comfyui_checkpoint_info() -> dict[str, object]:
-        return comfyui_loader_info("CheckpointLoaderSimple", "ckpt_name", ["pixverse-v6"])
+        return comfyui_loader_info("CheckpointLoaderSimple", "ckpt_name", list(SUPPORTED_VIDEO_MODELS))
 
     @app.get(f"{prefix}/object_info/UNETLoader")
     async def comfyui_unet_info() -> dict[str, object]:
-        return comfyui_loader_info("UNETLoader", "unet_name", ["pixverse-v6"])
+        return comfyui_loader_info("UNETLoader", "unet_name", list(SUPPORTED_VIDEO_MODELS))
 
     @app.get(f"{prefix}/object_info/LoraLoader")
     async def comfyui_lora_info() -> dict[str, object]:
@@ -532,9 +533,7 @@ def create_app(
 
     async def _create_openrouter_video(request: Request) -> dict[str, str]:
         payload = await _read_json_object(request, max_bytes=openrouter_json_limit)
-        model = payload.get("model", "pixverse-v6")
-        if model != "pixverse-v6":
-            raise HTTPException(status_code=400, detail="model must be pixverse-v6")
+        model = payload.get("model", DEFAULT_VIDEO_MODEL)
         duration = payload.get("duration", 10)
         upload_name: str | None = None
         frame_images = payload.get("frame_images")
@@ -584,6 +583,7 @@ def create_app(
                     "resolution": payload.get("resolution", "720p"),
                     "generate_audio": payload.get("generate_audio", True),
                     "grounding": payload.get("grounding", True),
+                    "model": model,
                     **({"image": upload_name} if upload_name else {}),
                 },
             }
